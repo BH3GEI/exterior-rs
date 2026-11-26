@@ -851,7 +851,42 @@ fn commands_page(kind: Kind, agent: &str, page: usize) -> (String, Value) {
 /// agent pauses (pause_ms); paragraphs of one topic within merge_s go out together as one message, and whatever is
 /// left goes out at once when the turn ends. This thread only gathers; each topic's sender (Lanes) sends, so one
 /// topic's slow send does not hold up the others. Every send waits its turn in brief's queue.
-fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
+/// Seconds between edits of a retry status message.
+const RETRY_EDIT: u64 = 30;
+/// The latest text of each topic's retry status message (see status_line).
+static RETRY_TXT: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// One status message per turn for retries: the first notice sends it, later ones edit it in place. `last`: the
+/// turn is over, the next retry starts a new message.
+fn status_line(lanes: &mut Lanes, own: &Own, sessions: &Sessions, tid: &str, t: &str, last: bool) {
+    RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), t.to_string());
+    let (own, sessions, tid) = (own.clone(), sessions.clone(), tid.to_string());
+    lanes.push(&tid.clone(), move || {
+        // what is current when this runs: updates that piled up go out as one
+        let now = RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).get(&tid).cloned();
+        if let Some(now) = now {
+            let n = store::note(&tid);
+            // a long outage changes the count every second: the shared Telegram queue gets an edit at most every
+            // RETRY_EDIT; the first notice and the last word always go out
+            let recent = n["retry_at"].as_u64().is_some_and(|t| store::now().saturating_sub(t) < RETRY_EDIT) && n["retry_msg"].is_u64();
+            if n["retry_shown"].as_str() != Some(now.as_str()) && (last || !recent) {
+                store::note_set(&tid, "retry_at", json!(store::now()));
+                let body = text::sys_warn(&now);
+                let edited = n["retry_msg"].as_u64().is_some_and(|id| brief::tg_post("/api/edit", json!({"chat": tid, "id": id, "text": body}), true).is_ok());
+                if !edited { if let Some(id) = send(&own, &sessions, &tid, &body) { store::note_set(&tid, "retry_msg", json!(id)); } }
+                store::note_set(&tid, "retry_shown", json!(now));
+            }
+        }
+        if last {
+            RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).remove(&tid);
+            store::note_set(&tid, "retry_msg", Value::Null);
+            store::note_set(&tid, "retry_shown", Value::Null);
+            store::note_set(&tid, "retry_at", Value::Null);
+        }
+    });
+}
+
+fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
     /// buf: text still coming in; last: when the last piece came; said: paragraphs waiting to go out, since when
     /// held: finished turns' words waiting for the topic's earlier messages to go out; they go before `said`
     struct Out { gen: u64, buf: String, last: Instant, said: Vec<String>, since: Option<Instant>, spoke: bool, held: Vec<String> }
@@ -890,7 +925,13 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
                 renew(o, gen);
                 if gen == o.gen { o.buf.push_str(&delta); o.last = Instant::now(); }
             }
+            Ev::Retry { tid, gen, text: t } => {
+                if current(&tid, gen) { status_line(&mut lanes, &own, &sessions, &tid, &t, false); }
+            }
             Ev::Done { tid, gen, text: answer, stopped, error } => {
+                // cut off by the network or the service: carried on every second until a turn ends properly
+                let net = error.clone().filter(|e| !stopped && agents::transient(e) && current(&tid, gen) && store::note(&tid)["exhausted"].is_null());
+                let error = if net.is_some() { None } else { error };
                 let mut o = match outs.remove(&tid) {
                     Some(o) if o.gen == gen => o,
                     // another agent's: only words held from finished turns are kept
@@ -905,7 +946,32 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
                 if !streamed { if let Some(a) = answer.filter(|t| !t.trim().is_empty()) { o.said.push(a.trim().to_string()); } }
                 if stopped { o.said.push(text::sys(text::STOPPED_SUFFIX)); }
                 if let Some(e) = &error { o.said.push(text::failed(e)); }
-                if o.said.is_empty() && !o.spoke { o.said.push(text::sys(text::DONE_EMPTY)); }
+                let tries = store::note(&tid)["net_retry"].as_u64().unwrap_or(0);
+                if let Some(e) = &net {
+                    // the error itself is in the status message, not once a second in the topic
+                    o.said.retain(|p| p.trim() != e.trim() && !p.trim_start().starts_with("API Error"));
+                    let n = tries + 1;
+                    store::note_set(&tid, "net_retry", json!(n));
+                    if n <= 3 || n % 60 == 0 { store::log(&format!("{tid}: turn cut off ({}), carrying on (#{n})", agents::last_lines(e))); }
+                    status_line(&mut lanes, &own, &sessions, &tid, &text::net_retrying(n, &agents::clip(e)), false);
+                    let (sessions, own, tx, t) = (sessions.clone(), own.clone(), tx.clone(), tid.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        // /exterior_stop, a message from the user, the topic closed: no more
+                        let go = store::note(&t)["net_retry"].as_u64() == Some(n)
+                            && sessions.lock().unwrap().get(&t).is_some_and(|s| !s.deleted && !s.pending);
+                        if go { handle(&sessions, &own, &tx, &t, text::NET_CONTINUE); }
+                    });
+                } else {
+                    if tries > 0 {
+                        store::note_set(&tid, "net_retry", Value::Null);
+                        if error.is_none() && !stopped { status_line(&mut lanes, &own, &sessions, &tid, &text::net_recovered(tries), true); }
+                    }
+                    if store::note(&tid)["retry_msg"].is_u64() || RETRY_TXT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&tid)) {
+                        status_line(&mut lanes, &own, &sessions, &tid, &RETRY_TXT.lock().unwrap().as_ref().and_then(|m| m.get(&tid).cloned()).unwrap_or_default(), true);
+                    }
+                }
+                if o.said.is_empty() && !o.spoke && net.is_none() { o.said.push(text::sys(text::DONE_EMPTY)); }
                 let body = o.said.join("\n\n");
                 // the topic is still sending earlier messages (it has fallen behind): this turn's words wait with
                 // what else piles up and go out merged with it (see the loop below), answers first, instead of one
@@ -1136,7 +1202,7 @@ fn run(sessions: Sessions) {
     }
     let own: Own = Arc::new(Mutex::new(HashSet::new()));
     let (tx, rx) = channel();
-    { let (s, o) = (sessions.clone(), own.clone()); std::thread::spawn(move || output(rx, s, o)); }
+    { let (s, o, t) = (sessions.clone(), own.clone(), tx.clone()); std::thread::spawn(move || output(rx, s, o, t)); }
     std::thread::spawn(|| for _ in 0..5 {
         match build_menu() {
             Ok(n) => { store::log(&format!("menu: {n} commands")); break; }
@@ -1386,7 +1452,7 @@ fn last_heard(tid: &str) -> Option<u64> { HEARD.lock().unwrap().as_ref()?.get(ti
 
 fn ev_tid(ev: &Ev) -> &str {
     match ev {
-        Ev::Text { tid, .. } | Ev::Done { tid, .. } | Ev::Session { tid, .. } | Ev::Note { tid, .. } | Ev::Resolved { tid, .. } | Ev::Step { tid, .. }
+        Ev::Text { tid, .. } | Ev::Done { tid, .. } | Ev::Session { tid, .. } | Ev::Note { tid, .. } | Ev::Retry { tid, .. } | Ev::Resolved { tid, .. } | Ev::Step { tid, .. }
         | Ev::Exhausted { tid, .. } | Ev::Context { tid, .. } | Ev::Usage { tid, .. } | Ev::Quota { tid, .. } | Ev::Exited { tid, .. } => tid,
     }
 }
@@ -1537,6 +1603,9 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
         store::note_set(chat, "active", json!(store::now()));
         store::log(&format!("<- {}: {}", s.name, msg.chars().take(80).collect::<String>()));
         let t = msg.trim();
+        // anything but exterior's own carrying on (a message from the user, /exterior_stop) ends the automatic retries
+        let retried = store::note(chat)["net_retry"].as_u64().unwrap_or(0);
+        if retried > 0 && t != text::NET_CONTINUE { store::note_set(chat, "net_retry", Value::Null); }
         let n = store::note(chat);
         let cur = n["agent"].as_str().unwrap_or("").to_string();
         let dev = store::device(&s.dev);
@@ -1585,7 +1654,11 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                 if let Some(a) = s.agent.as_ref() { ctl = Some((a.ctl(), k, name, arg.clone())); }
             }
         } else if own_cmd == Some("stop") {
-            match s.agent.as_mut() { Some(a) if s.pending => a.stop(), _ => reply = Some(text::NOTHING_RUNNING.into()) }
+            match s.agent.as_mut() {
+                Some(a) if s.pending => a.stop(),
+                _ if retried > 0 => reply = Some(text::sys(&text::net_given_up(retried))),
+                _ => reply = Some(text::NOTHING_RUNNING.into()),
+            }
         } else if own_cmd == Some("agent") && arg.is_empty() {
             reply = Some(text::current_agent(&cur));
             let names: Vec<(String, String)> = agent_names(&s.dev).into_iter().filter(|n| *n != cur).map(|n| (n.clone(), format!("/{OWN}agent {n}"))).collect();
@@ -2054,6 +2127,7 @@ mod lane_tests {
                 let _ = std::io::Read::read_to_string(r.as_reader(), &mut b);
                 let v: Value = serde_json::from_str(&b).unwrap_or(Value::Null);
                 let what = v["name"].as_str().map(|n| format!("file {n}")).or(v["text"].as_str().map(String::from)).unwrap_or_default();
+                let what = if r.url() == "/api/edit" { format!("edit {what}") } else { what };
                 if r.url() == "/api/send_file" && v["chat"] == "tgbot:slow" { std::thread::sleep(Duration::from_secs(3)); }
                 g.lock().unwrap().push((v["chat"].as_str().unwrap_or("").to_string(), what));
                 let _ = r.respond(tiny_http::Response::from_string(r#"{"id":1}"#));
@@ -2081,7 +2155,7 @@ mod lane_tests {
         }
         *LIVE.lock().unwrap() = Some(sessions.clone());
         let (tx, rx) = channel();
-        { let s = sessions.clone(); std::thread::spawn(move || output(rx, s, Arc::new(Mutex::new(HashSet::new())))); }
+        { let (s, t) = (sessions.clone(), tx.clone()); std::thread::spawn(move || output(rx, s, Arc::new(Mutex::new(HashSet::new())), t)); }
         (sessions, tx)
     }
 
@@ -2208,6 +2282,35 @@ mod lane_tests {
         push(&mut lanes, "tgbot:ans", "a4".into());
         assert!(!owed(|o| o.urgent["tgbot:ans"] >= o.pushed["tgbot:ans"]));
         wait(&|| handed("tgbot:ans") == 0);
+    }
+
+    #[test]
+    fn network_errors_carry_on_in_one_status_message() {
+        let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir();
+        let got: Got = Arc::default();
+        let port = fake_brief(&got);
+        store::set_config(&json!({"brief": {"url": format!("http://127.0.0.1:{port}"), "key": crate::crypt::seal("k")},
+            "params": {"tg_gap_ms": "0", "merge_s": "0", "pause_ms": "0"},
+            "devices": [{"name": "here", "host": "local", "infra": dir.join("no-knowledge").display().to_string()}]}));
+        let (_sessions, tx) = topics(&dir, &[("tgbot:net", true)]);
+        let e = "API Error: Connection dropped (ECONNRESET). Check those or switch networks, then try again.";
+        tx.send(Ev::Retry { tid: "tgbot:net".into(), gen: 1, text: "接口请求失败，正在进行第 1/10 次重试".into() }).unwrap();
+        tx.send(Ev::Retry { tid: "tgbot:net".into(), gen: 1, text: "接口请求失败，正在进行第 2/10 次重试".into() }).unwrap();
+        tx.send(Ev::Text { tid: "tgbot:net".into(), gen: 1, delta: e.into() }).unwrap();
+        tx.send(Ev::Done { tid: "tgbot:net".into(), gen: 1, text: None, stopped: false, error: Some(e.into()) }).unwrap();
+        wait(&|| store::note("tgbot:net")["net_retry"] == json!(1));
+        // the user steps in before the second: no more automatic retries
+        store::note_set("tgbot:net", "net_retry", Value::Null);
+        wait(&|| handed("tgbot:net") == 0);
+        let net = of(&got, "tgbot:net");
+        // one status message (the later notices edit it), and the error is not repeated as text
+        assert_eq!(net.iter().filter(|m| !m.starts_with("edit ")).count(), 1, "{net:?}");
+        assert!(!net.iter().any(|m| m.contains("API Error") && !m.contains("自动续")), "{net:?}");
+        assert!(store::note("tgbot:net")["retry_msg"].is_u64());
+        let k = of(&got, "tgbot:net").len();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(of(&got, "tgbot:net").len(), k);
     }
 
     #[test]

@@ -495,6 +495,11 @@ pub fn dialog_cancelled(kind: &str, title: &str) -> String {
     let what = match kind { "select" => "选择", "confirm" => "确认", _ => "输入" };
     format!("pi 扩展请求你进行{what}：「{title}」。exterior 目前无法转交此类请求，已将其取消。")
 }
+/// What exterior says to the agent to carry on a turn that a network error cut off.
+pub const NET_CONTINUE: &str = "继续（上一轮因网络或服务错误中断，exterior 自动续上）";
+pub fn net_retrying(n: u64, e: &str) -> String { format!("本轮因网络或服务错误中断（{e}），exterior 每秒自动续一次，已续 {n} 次。发 /exterior_stop 停止。") }
+pub fn net_recovered(n: u64) -> String { format!("网络已恢复，exterior 自动续了 {n} 次后本轮正常结束。") }
+pub fn net_given_up(n: u64) -> String { format!("已停止自动重试（共续 {n} 次）。") }
 pub fn compaction_failed(e: &str) -> String { format!("上下文压缩失败：{e}") }
 pub fn codex_request_declined(method: &str) -> String { format!("codex 发出了 exterior 不支持的请求（{method}），已拒绝。") }
 pub fn mcp_failed(name: &str, e: &str) -> String { if e.is_empty() { format!("MCP 服务 {name} 启动失败") } else { format!("MCP 服务 {name} 启动失败：{e}") } }

@@ -73,8 +73,10 @@ pub enum Ev {
     Text { tid: String, gen: u64, delta: String },
     Done { tid: String, gen: u64, text: Option<String>, stopped: bool, error: Option<String> },
     Session { tid: String, gen: u64, id: String },
-    /// side notice worth showing the user: rate limit, model fallback, API retry
+    /// side notice worth showing the user: rate limit, model fallback
     Note { tid: String, gen: u64, text: String },
+    /// the agent retries a failed request itself: shown in one status message per turn, updated in place
+    Retry { tid: String, gen: u64, text: String },
     /// the command picked a concrete account (cc0 → cc6): later restarts use that one
     Resolved { tid: String, gen: u64, name: String },
     /// a step of the agent's work that is not its answer: thinking, a tool call with its output, a protocol event.
@@ -359,7 +361,7 @@ impl Agent {
                     "error" if p["willRetry"] == true => {
                         retries += 1;
                         if worth_noting(retries) {
-                            let _ = tx.send(Ev::Note { tid: tid.clone(), gen, text: text::retrying(text::Source::Codex, retries, 0, &clip(p["error"]["message"].as_str().unwrap_or(""))) });
+                            let _ = tx.send(Ev::Retry { tid: tid.clone(), gen, text: text::retrying(text::Source::Codex, retries, 0, &clip(p["error"]["message"].as_str().unwrap_or(""))) });
                         }
                     }
                     "error" => { error = Some(codex_error(&p["error"])); }
@@ -867,7 +869,8 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, b
                 c => step(text::event_title("user"), pretty(c)),
             },
             // thinking_tokens is a running counter of the thinking that arrives in full anyway
-            Some("system") if v["subtype"] != "thinking_tokens" => {
+            // api_retry: in the status message (claude_note), not one folded step per attempt
+            Some("system") if v["subtype"] != "thinking_tokens" && v["subtype"] != "api_retry" => {
                 if v["subtype"] == "compact_boundary" {
                     let _ = tx.send(Ev::Context { tid: tid.clone(), gen, tokens: 0 });
                     let m = if v["compact_metadata"].is_object() { &v["compact_metadata"] } else { &v["compactMetadata"] };
@@ -899,7 +902,8 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, b
             if v["type"] == "rate_limit_event" && v["rate_limit_info"]["status"] == "rejected" {
                 let _ = tx.send(Ev::Exhausted { tid: tid.clone(), gen, why: t.clone() });
             }
-            let _ = tx.send(Ev::Note { tid: tid.clone(), gen, text: t });
+            if v["subtype"] == "api_retry" { let _ = tx.send(Ev::Retry { tid: tid.clone(), gen, text: t }); }
+            else { let _ = tx.send(Ev::Note { tid: tid.clone(), gen, text: t }); }
         }
         // a new text block (after a tool call, say) is a new paragraph
         if !compacting && v["event"]["type"] == "content_block_start" && v["event"]["content_block"]["type"] == "text" { let _ = tx.send(Ev::Text { tid: tid.clone(), gen, delta: "\n\n".into() }); }
@@ -1119,7 +1123,7 @@ fn read_pi(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, busy:
             Some("auto_retry_start") => {
                 let a = v["attempt"].as_i64().unwrap_or(0);
                 if worth_noting(a) {
-                    let _ = tx.send(Ev::Note { tid: tid.clone(), gen, text: text::retrying(text::Source::Model, a, v["maxAttempts"].as_i64().unwrap_or(0), &clip(v["errorMessage"].as_str().unwrap_or(""))) });
+                    let _ = tx.send(Ev::Retry { tid: tid.clone(), gen, text: text::retrying(text::Source::Model, a, v["maxAttempts"].as_i64().unwrap_or(0), &clip(v["errorMessage"].as_str().unwrap_or(""))) });
                 }
             }
             Some("auto_retry_end") if v["success"] == false => {
@@ -1299,6 +1303,19 @@ fn resets(w: &Value) -> String {
     w["resetsAt"].as_i64().map(|t| t - crate::store::now() as i64).filter(|l| *l > 0).map(|l| text::resets_in(l / 3600, l % 3600 / 60)).unwrap_or_default()
 }
 
+/// A turn that failed for the network or the service (connection dropped, timeout, overloaded, 5xx), not for the
+/// account (401/403, usage limit, quota) or the request: worth trying again until it goes through.
+pub fn transient(e: &str) -> bool {
+    let e = e.to_lowercase();
+    const ACCOUNT: [&str; 14] = ["401", "403", "unauthorized", "forbidden", "authentication", "api key", "oauth", "log in", "login",
+        "usage limit", "limit reached", "quota", "credit", "billing"];
+    const NET: [&str; 33] = ["econnreset", "etimedout", "econnrefused", "econnaborted", "epipe", "eai_again", "enotfound", "ehostunreach",
+        "enetunreach", "socket", "connection", "network", "timed out", "timeout", "fetch failed", "overloaded", "529", "500", "502",
+        "503", "504", "internal server error", "bad gateway", "service unavailable", "stream disconnected", "reconnecting",
+        "premature close", "other side closed", "no response", "upstream", "429", "rate limit", "too many requests"];
+    !ACCOUNT.iter().any(|k| e.contains(k)) && NET.iter().any(|k| e.contains(k))
+}
+
 /// Whether a retry is worth a message: every one is (nothing is held back).
 fn worth_noting(_attempt: i64) -> bool { true }
 
@@ -1455,6 +1472,10 @@ mod note_tests {
         assert_eq!(claude_note(&json!({"type":"system","subtype":"init"})), None);
         assert!(claude_note(&json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"error":"overloaded"})).unwrap().contains("1/10"));
         assert!(claude_note(&json!({"type":"system","subtype":"api_retry","attempt":2})).is_some());   // every retry is shown
+        for e in ["API Error: Connection dropped (ECONNRESET). A VPN, firewall…", "API Error: 529 overloaded_error", "stream disconnected before completion",
+                  "Request timed out.", "API Error: 503 Service Unavailable", "fetch failed"] { assert!(super::transient(e), "{e}"); }
+        for e in ["API Error: 401 authentication_error", "Claude AI usage limit reached|1795700000", "API Error: 403 forbidden",
+                  "API Error: 400 prompt is too long", "You've hit your usage limit", "quota exceeded"] { assert!(!super::transient(e), "{e}"); }
         assert_eq!(claude_note(&json!({"type":"assistant"})), None);
     }
 }
