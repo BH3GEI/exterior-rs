@@ -547,6 +547,18 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
                 ss.values().find(|t| !t.deleted && t.name == to).map(|t| t.tid.clone()).ok_or_else(|| text::relay_to_unknown(&to, ""))?
             };
             brief::post("/api/bots/release", json!({"chat": chat})).map_err(err)?;
+            // a closed topic's work is over: end its agent too (mid-turn or idle), or it keeps working and reporting;
+            // its session stays, so a later message in the topic resumes it
+            if let Some(sessions) = LIVE.lock().unwrap().clone() {
+                if let Some(s) = sessions.lock().unwrap().get_mut(&chat) {
+                    if let Some(a) = s.agent.as_mut() {
+                        a.stop(); a.kill();
+                        store::log(&format!("topic closed, closing process of {}", s.name));
+                    }
+                    if s.agent.is_some() || s.pending { set_status(&s.tid, st::STOPPED); }
+                    s.agent = None; s.gen += 1; s.pending = false;
+                }
+            }
             Ok(text::topic_closed(&to, &chat))
         }
         _ => Err(text::TOPIC_USAGE.into()),
