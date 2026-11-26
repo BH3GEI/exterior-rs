@@ -168,6 +168,19 @@ pub fn pack(pieces: Vec<String>) -> Vec<String> {
     if !cur.is_empty() { msgs.push(cur); }
     msgs
 }
+/// What a topic has waiting, as messages. Normally `pack`, in order. When it has fallen behind (steps and words take
+/// turns more than once: several paragraphs and runs of steps piled up while its last message waited for a slot),
+/// what the agent said goes first, all in one message, and the folded steps after it: each message waits a whole
+/// round of the shared queue, so a backlog cut at every switch would keep the answers minutes late.
+pub fn pack_backlog(pieces: Vec<String>) -> Vec<String> {
+    let is_step = |p: &String| p.starts_with("<details>");
+    let runs = pieces.windows(2).filter(|w| is_step(&w[0]) != is_step(&w[1])).count() + 1;
+    if runs <= 2 { return pack(pieces); }
+    let (steps, words): (Vec<String>, Vec<String>) = pieces.into_iter().partition(is_step);
+    let mut m = pack(words);
+    m.extend(pack(steps));
+    m
+}
 /// A message as it goes out: text, or a file the agent pointed to with `![说明](路径)`.
 #[derive(Debug, PartialEq)]
 pub enum Piece { Text(String), File { alt: String, path: String } }

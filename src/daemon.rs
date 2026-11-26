@@ -853,13 +853,27 @@ fn commands_page(kind: Kind, agent: &str, page: usize) -> (String, Value) {
 /// topic's slow send does not hold up the others. Every send waits its turn in brief's queue.
 fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
     /// buf: text still coming in; last: when the last piece came; said: paragraphs waiting to go out, since when
-    struct Out { gen: u64, buf: String, last: Instant, said: Vec<String>, since: Option<Instant>, spoke: bool }
-    let fresh = |gen| Out { gen, buf: String::new(), last: Instant::now(), said: Vec::new(), since: None, spoke: false };
+    /// held: finished turns' words waiting for the topic's earlier messages to go out; they go before `said`
+    struct Out { gen: u64, buf: String, last: Instant, said: Vec<String>, since: Option<Instant>, spoke: bool, held: Vec<String> }
+    let fresh = |gen| Out { gen, buf: String::new(), last: Instant::now(), said: Vec::new(), since: None, spoke: false, held: Vec::new() };
+    // a new agent (gen) drops what the old one was still saying, but not a finished turn's words waiting to go out
+    let renew = |o: &mut Out, gen: u64| if gen > o.gen {
+        let (held, since) = (std::mem::take(&mut o.held), o.since);
+        *o = fresh(gen);
+        if !held.is_empty() { o.held = held; o.since = since; }
+    };
+    let merge_now = |tid: &str| window(&sessions)(tid);
     fn settle(o: &mut Out) {
         let t = std::mem::take(&mut o.buf);
         if !t.trim().is_empty() { o.said.push(t.trim().to_string()); o.since.get_or_insert(Instant::now()); }
     }
-    fn take(o: &mut Out) -> Vec<String> { o.since = None; if !o.said.is_empty() { o.spoke = true; } text::pack(std::mem::take(&mut o.said)) }
+    fn take(o: &mut Out) -> Vec<String> {
+        o.since = None;
+        if !o.said.is_empty() { o.spoke = true; }
+        let mut all = std::mem::take(&mut o.held);
+        all.append(&mut o.said);
+        text::pack_backlog(all)
+    }
     let mut outs: HashMap<String, Out> = HashMap::new();
     let mut lanes = Lanes::default();
     loop {
@@ -873,11 +887,16 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
         match ev {
             Ev::Text { tid, gen, delta } => {
                 let o = outs.entry(tid).or_insert_with(|| fresh(gen));
-                if gen > o.gen { *o = fresh(gen); }
+                renew(o, gen);
                 if gen == o.gen { o.buf.push_str(&delta); o.last = Instant::now(); }
             }
             Ev::Done { tid, gen, text: answer, stopped, error } => {
-                let mut o = outs.remove(&tid).filter(|o| o.gen == gen).unwrap_or_else(|| fresh(gen));
+                let mut o = match outs.remove(&tid) {
+                    Some(o) if o.gen == gen => o,
+                    // another agent's: only words held from finished turns are kept
+                    Some(old) => { let mut f = fresh(gen); if !old.held.is_empty() { f.held = old.held; f.since = old.since; } f }
+                    None => fresh(gen),
+                };
                 let streamed = !o.buf.trim().is_empty() || !o.said.is_empty();
                 // claude's answer to a bare /model ("Usage: /model <name>. Available: …"): buttons to pick one
                 let model_choice = answer.as_deref().and_then(text::claude_model_usage);
@@ -887,11 +906,23 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
                 if stopped { o.said.push(text::sys(text::STOPPED_SUFFIX)); }
                 if let Some(e) = &error { o.said.push(text::failed(e)); }
                 if o.said.is_empty() && !o.spoke { o.said.push(text::sys(text::DONE_EMPTY)); }
-                let msgs = take(&mut o);
-                let body = msgs.join("\n\n");
-                // handed over before the turn is marked over, so the topic counts as running until they are sent
-                { let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
-                  lanes.push(&tid, move || for m in &msgs { if deliver(&own, &sessions, &t, m).is_none() { store::log(&format!("answer for {t} could not be delivered")); } }); }
+                let body = o.said.join("\n\n");
+                // the topic is still sending earlier messages (it has fallen behind): this turn's words wait with
+                // what else piles up and go out merged with it (see the loop below), answers first, instead of one
+                // more job of several messages at the back of its line. What must follow the answer cannot wait.
+                let behind = handed(&tid) > 0 && model_choice.is_none() && store::note(&tid)["exhausted"].is_null();
+                if behind {
+                    let mut s = std::mem::take(&mut o.said);
+                    o.held.append(&mut s);
+                    o.spoke = false;
+                    o.since = Instant::now().checked_sub(merge_now(&tid)).or(o.since);
+                    outs.insert(tid.clone(), o);
+                } else {
+                    let msgs = take(&mut o);
+                    // handed over before the turn is marked over, so the topic counts as running until they are sent
+                    let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
+                    lanes.push(&tid, move || for m in &msgs { if deliver(&own, &sessions, &t, m).is_none() { store::log(&format!("answer for {t} could not be delivered")); } });
+                }
                 if let Some(listed) = model_choice {
                     let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
                     lanes.push(&tid, move || {
@@ -943,14 +974,14 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
                 // notes join the topic's waiting paragraphs, in order
                 if current(&tid, gen) {
                     let o = outs.entry(tid).or_insert_with(|| fresh(gen));
-                    if gen > o.gen { *o = fresh(gen); }
+                    renew(o, gen);
                     settle(o); o.said.push(text::note(&t)); o.since.get_or_insert(Instant::now());
                 }
             }
             Ev::Step { tid, gen, title, body } => {
                 if current(&tid, gen) {
                     let o = outs.entry(tid).or_insert_with(|| fresh(gen));
-                    if gen > o.gen { *o = fresh(gen); }
+                    renew(o, gen);
                     settle(o); o.said.extend(text::step(&title, &body)); o.since.get_or_insert(Instant::now());
                 }
             }
@@ -1035,12 +1066,19 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own) {
             if msgs.is_empty() { continue; }
             let first = msgs.remove(0);
             // what did not fit stays first in line for this topic
-            if !msgs.is_empty() { o.said = msgs; o.since = Instant::now().checked_sub(merge(&tid)).or(o.since); }
+            if !msgs.is_empty() {
+                // a running turn's go back to what it is saying; a finished one's stay held
+                if sessions.lock().unwrap().get(&tid).is_some_and(|s| s.pending) { o.said = msgs; } else { o.held = msgs; }
+                o.since = Instant::now().checked_sub(merge(&tid)).or(o.since);
+            }
+            let sessions_ref = &sessions;
             let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
             lanes.push(&tid, move || { deliver(&own, &sessions, &t, &first); });
+            // a finished turn's words: the user is waiting for them
+            if !sessions_ref.lock().unwrap().get(&tid).is_some_and(|s| s.pending) { hurry(&tid); }
         }
         // text still being gathered is owed too
-        let gathering: HashSet<String> = outs.iter().filter(|(_, o)| !o.said.is_empty() || !o.buf.trim().is_empty()).map(|(t, _)| t.clone()).collect();
+        let gathering: HashSet<String> = outs.iter().filter(|(_, o)| !o.said.is_empty() || !o.held.is_empty() || !o.buf.trim().is_empty()).map(|(t, _)| t.clone()).collect();
         owed(|o| o.gathering = gathering);
     }
 }
@@ -1772,6 +1810,15 @@ mod tests {
         let m = text::pack(vec![text::step("💭 思考", "x")[0].clone(), "回答".into(), text::step("🔧 Bash", "y")[0].clone(), text::step("🔧 Bash", "z")[0].clone()]);
         assert_eq!(m.len(), 3);
         assert_eq!(m[1], "回答");
+        // a backlog: the words go first, together; the steps after them, together
+        let st = |t: &str| text::step(t, "y")[0].clone();
+        let b = text::pack_backlog(vec![st("init"), "答一".into(), st("result"), st("init"), "答二".into(), st("result")]);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0], "答一\n\n答二");
+        assert!(b[1].starts_with("<details>") && b[1].matches("<details>").count() == 4);
+        // one turn as usual: steps, then the answer, in order
+        assert_eq!(text::pack_backlog(vec![st("Bash"), "答".into()]).len(), 2);
+        assert_eq!(text::pack_backlog(vec![st("Bash"), "答".into()])[1], "答");
         // a blank line early on does not make it cut mid-line
         let body = format!("\n\n── 输出 ──\n{}", "一行代码;\n".repeat(20000));
         for part in text::split_text(&body, 28000) { assert!(part.ends_with(';') || part.ends_with(";\n"), "{}", &part[part.len() - 20..]); }
@@ -2197,6 +2244,36 @@ mod lane_tests {
         wait(&|| of(&got, "tgbot:run").len() == 3);
         assert!(of(&got, "tgbot:run")[2].contains("s3"));
         wait(&|| running("tgbot:run") == Some((false, false)) || handed("tgbot:run") == 0);
+    }
+
+    #[test]
+    fn a_topic_behind_sends_answers_first_merged() {
+        let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir();
+        let got: Got = Arc::default();
+        let port = fake_brief(&got);
+        store::set_config(&json!({"brief": {"url": format!("http://127.0.0.1:{port}"), "key": crate::crypt::seal("k")},
+            "params": {"tg_gap_ms": "700", "merge_s": "0", "pause_ms": "0", "busy_merge_s": "0"},
+            "devices": [{"name": "here", "host": "local", "infra": dir.join("no-knowledge").display().to_string()}]}));
+        let (_sessions, tx) = topics(&dir, &[("tgbot:hub", true)]);
+        let step = |b: &str| Ev::Step { tid: "tgbot:hub".into(), gen: 1, title: "t".into(), body: b.into() };
+        let text = |t: &str| Ev::Text { tid: "tgbot:hub".into(), gen: 1, delta: t.into() };
+        // three short turns, one after another, faster than the queue lets their messages out
+        for i in 1..=3 {
+            tx.send(step(&format!("s{i}"))).unwrap();
+            tx.send(text(&format!("ans{i}"))).unwrap();
+            tx.send(done("tgbot:hub", &format!("ans{i}"))).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        wait(&|| of(&got, "tgbot:hub").len() >= 4);
+        std::thread::sleep(Duration::from_millis(1000));
+        let hub = of(&got, "tgbot:hub");
+        // the first turn as it was; the two that piled up behind it: their answers together, then their steps
+        assert_eq!(hub.len(), 4, "{hub:?}");
+        assert!(hub[0].contains("s1") && hub[1] == "ans1", "{hub:?}");
+        assert_eq!(hub[2], "ans2\n\nans3", "{hub:?}");
+        assert!(hub[3].contains("s2") && hub[3].contains("s3"), "{hub:?}");
+        wait(&|| handed("tgbot:hub") == 0 && !owes("tgbot:hub"));
     }
 }
 
