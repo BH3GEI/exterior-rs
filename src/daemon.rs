@@ -859,12 +859,12 @@ static RETRY_TXT: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// One status message per turn for retries: the first notice sends it, later ones edit it in place. `last`: the
 /// turn is over, the next retry starts a new message.
 fn status_line(lanes: &mut Lanes, own: &Own, sessions: &Sessions, tid: &str, t: &str, last: bool) {
-    RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), t.to_string());
+    if !t.is_empty() { RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), t.to_string()); }
     let (own, sessions, tid) = (own.clone(), sessions.clone(), tid.to_string());
     lanes.push(&tid.clone(), move || {
         // what is current when this runs: updates that piled up go out as one
         let now = RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).get(&tid).cloned();
-        if let Some(now) = now {
+        if let Some(now) = now.filter(|t| !t.is_empty()) {
             let n = store::note(&tid);
             // a long outage changes the count every second: the shared Telegram queue gets an edit at most every
             // RETRY_EDIT; the first notice and the last word always go out
@@ -967,8 +967,10 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                         store::note_set(&tid, "net_retry", Value::Null);
                         if error.is_none() && !stopped { status_line(&mut lanes, &own, &sessions, &tid, &text::net_recovered(tries), true); }
                     }
-                    if store::note(&tid)["retry_msg"].is_u64() || RETRY_TXT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&tid)) {
-                        status_line(&mut lanes, &own, &sessions, &tid, &RETRY_TXT.lock().unwrap().as_ref().and_then(|m| m.get(&tid).cloned()).unwrap_or_default(), true);
+                    // the lock is let go before status_line takes it again
+                    let shown = RETRY_TXT.lock().unwrap().as_ref().and_then(|m| m.get(&tid).cloned());
+                    if store::note(&tid)["retry_msg"].is_u64() || shown.is_some() {
+                        status_line(&mut lanes, &own, &sessions, &tid, &shown.unwrap_or_default(), true);
                     }
                 }
                 if o.said.is_empty() && !o.spoke && net.is_none() { o.said.push(text::sys(text::DONE_EMPTY)); }
@@ -2311,6 +2313,26 @@ mod lane_tests {
         let k = of(&got, "tgbot:net").len();
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(of(&got, "tgbot:net").len(), k);
+    }
+
+    #[test]
+    fn a_retried_turn_that_ends_well_does_not_stop_the_output() {
+        let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir();
+        let got: Got = Arc::default();
+        let port = fake_brief(&got);
+        store::set_config(&json!({"brief": {"url": format!("http://127.0.0.1:{port}"), "key": crate::crypt::seal("k")},
+            "params": {"tg_gap_ms": "0", "merge_s": "0", "pause_ms": "0"},
+            "devices": [{"name": "here", "host": "local", "infra": dir.join("no-knowledge").display().to_string()}]}));
+        let (_sessions, tx) = topics(&dir, &[("tgbot:ok", true), ("tgbot:other", true)]);
+        tx.send(Ev::Retry { tid: "tgbot:ok".into(), gen: 1, text: "接口请求失败，正在进行第 1/2 次重试".into() }).unwrap();
+        tx.send(done("tgbot:ok", "好了")).unwrap();
+        tx.send(Ev::Note { tid: "tgbot:other".into(), gen: 1, text: "别的话题".into() }).unwrap();
+        wait(&|| !of(&got, "tgbot:other").is_empty());
+        assert!(!of(&got, "tgbot:other").is_empty());
+        wait(&|| handed("tgbot:ok") == 0 && of(&got, "tgbot:ok").iter().any(|m| m == "好了"));
+        assert!(of(&got, "tgbot:ok").iter().any(|m| m == "好了"), "{:?}", of(&got, "tgbot:ok"));
+        assert!(store::note("tgbot:ok")["retry_msg"].is_null());
     }
 
     #[test]
