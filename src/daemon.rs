@@ -1025,7 +1025,7 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
             Ev::Text { tid, gen, delta } => {
                 let o = outs.entry(tid).or_insert_with(|| fresh(gen));
                 renew(o, gen);
-                if gen == o.gen { if !delta.trim().is_empty() { o.worked = true; } o.buf.push_str(&delta); o.last = Instant::now(); }
+                if gen == o.gen { o.buf.push_str(&delta); o.last = Instant::now(); }
             }
             Ev::Retry { tid, gen, text: t } => {
                 if current(&tid, gen) { status_line(&mut lanes, &own, &sessions, &tid, &t, false); }
@@ -1047,7 +1047,8 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                 // the steps of a carried-on turn: shown if it got anywhere, dropped if it failed again
                 let quiet = std::mem::take(&mut o.quiet);
                 if net.is_none() && !quiet.is_empty() { let mut q = quiet; q.append(&mut o.said); o.said = q; }
-                let worked = o.worked || o.spoke;
+                // progress means a tool was used: words alone may be just the refusal
+                let worked = o.worked;
                 let streamed = !o.buf.trim().is_empty() || !o.said.is_empty();
                 // claude's answer to a bare /model ("Usage: /model <name>. Available: …"): buttons to pick one
                 let model_choice = answer.as_deref().and_then(text::claude_model_usage);
@@ -1130,7 +1131,7 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                         // out of quota: on to the next account or agent of the fallback list, by itself; when none is
                         // left, offer the accounts by hand. The message is kept and re-sent after the switch: whole
                         // if the turn had not got anywhere, else as "carry on"
-                        let resend = if worked { text::NET_CONTINUE.to_string() } else { n["turn_msg"].as_str().unwrap_or("").to_string() };
+                        let resend = if worked { text::QUOTA_CONTINUE.to_string() } else { n["turn_msg"].as_str().unwrap_or("").to_string() };
                         store::note_set(&tid, "retry_msg", json!(resend));
                         store::note_set(&tid, "exhausted", Value::Null);
                         let acct = n["resolved"].as_str().or(n["agent"].as_str()).unwrap_or("").to_string();
@@ -1468,7 +1469,7 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
     match retry {
         Some(m) => {
             send(own, sessions, chat, &text::sys(&text::account_switched_resend(to)));
-            let line = if m.starts_with('/') || m == text::NET_CONTINUE || store::note(chat)["retry_raw"] == true { m } else { text::resent(&m) };
+            let line = if m.starts_with('/') || m == text::NET_CONTINUE || m == text::QUOTA_CONTINUE || store::note(chat)["retry_raw"] == true { m } else { text::resent(&m) };
             store::note_set(chat, "retry_raw", Value::Null);
             handle(sessions, own, tx, chat, &line, Src::Queued(store::note(chat)["turn_user"] == true));
         }

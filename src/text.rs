@@ -500,6 +500,7 @@ pub fn exhausted_all(acct: &str, why: &str, left: Option<i64>) -> String {
     let when = left.filter(|l| *l > 0).map(|l| format!("最早约 {} 小时 {} 分钟后有账号恢复。", l / 3600, l % 3600 / 60)).unwrap_or_default();
     format!("{acct} 的额度已用完：{why}。备选账号也都没有余量了。{when}可以手动换一个账号继续当前会话，上一条消息会自动重发；也可以等额度重置。")
 }
+pub const QUOTA_CONTINUE: &str = "继续（上一轮因账号额度用完中断，exterior 已换账号，请接着做完）";
 /// What exterior says to the agent to carry on a turn that a network error cut off.
 pub const NET_CONTINUE: &str = "继续（上一轮因网络或服务错误中断，exterior 自动续上）";
 pub fn net_retrying(n: u64, e: &str) -> String { format!("本轮因网络或服务错误中断（{e}），exterior 每秒自动续一次，已续 {n} 次。发 /exterior_stop 停止。") }
