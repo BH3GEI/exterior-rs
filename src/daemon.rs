@@ -20,6 +20,9 @@ pub struct Session {
     pub active: Instant,
     /// the running (or last) turn was started by the user himself, not by a relay, watch batch or schedule
     pub user: bool,
+    /// no turn runs, but the topic is not free either: its turn is being moved to another account, or carried on
+    /// after a network error in a moment. New messages wait in the queue meanwhile.
+    pub hold: bool,
 }
 
 /// Who a message to a topic comes from. Queued: taken from the topic's queue (or exterior carrying on a turn):
@@ -56,7 +59,7 @@ fn queue_pop(chat: &str) -> Option<(String, bool)> {
 /// The running turn is over: the next queued message goes to the agent (in its own thread: handle may wait for a
 /// device).
 fn dispatch_next(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str) {
-    if sessions.lock().unwrap().get(chat).is_none_or(|s| s.pending || s.deleted) { return; }
+    if sessions.lock().unwrap().get(chat).is_none_or(|s| s.pending || s.hold || s.deleted) { return; }
     let Some((msg, user)) = queue_pop(chat) else { return };
     let (sessions, own, tx, chat) = (sessions.clone(), own.clone(), tx.clone(), chat.to_string());
     std::thread::spawn(move || handle(&sessions, &own, &tx, &chat, &msg, Src::Queued(user)));
@@ -66,8 +69,56 @@ fn dispatch_next(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str) {
 const PREEMPT_WAIT: Duration = Duration::from_secs(20);
 /// Relayed messages handed to their topics, in order per topic.
 static RELAY_IN: Mutex<Option<Inbound>> = Mutex::new(None);
-/// The Telegram copies of relayed messages, in order per topic.
-static RELAY_COPIES: Mutex<Option<Lanes>> = Mutex::new(None);
+/// The Telegram copies of relayed messages, in order per topic. Their own lines, not the topics' senders (Lanes):
+/// a copy waiting at the lowest priority must not count as the topic still having something to send, which holds
+/// its answers back (see output). COPIES_LEFT: copies not yet sent, for drain.
+static RELAY_COPIES: Mutex<Option<Inbound>> = Mutex::new(None);
+static COPIES_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The copies sent lately, per topic (when, the start of the text): one that went out although its send seemed to
+/// fail (and so is not known as exterior's own) is still not taken in as a new message when it comes back.
+static COPIES_SENT: Mutex<Vec<(String, u64, String)>> = Mutex::new(Vec::new());
+const COPY_KEEP: u64 = 3600;
+fn copy_key(t: &str) -> String { t.trim().chars().take(200).collect() }
+fn copy_note(chat: &str, t: &str) {
+    let mut c = COPIES_SENT.lock().unwrap();
+    let now = store::now();
+    c.retain(|e| now.saturating_sub(e.1) < COPY_KEEP);
+    c.push((chat.to_string(), now, copy_key(t)));
+}
+/// The Telegram copy of a relayed message, sent in the topic's copy line at the lowest priority.
+fn queue_copy(sessions: &Sessions, own: &Own, target: &str, all: &str) {
+    let (s2, o2, t2) = (sessions.clone(), own.clone(), target.to_string());
+    let parts = text::pack(vec![all.to_string()]);
+    for part in &parts { copy_note(target, part); }
+    COPIES_LEFT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    RELAY_COPIES.lock().unwrap().get_or_insert_with(Inbound::default).push(target, move || {
+        struct Done;
+        impl Drop for Done { fn drop(&mut self) { COPIES_LEFT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); } }
+        let _d = Done;
+        brief::with_priority(|| 2, || for part in &parts { send(&o2, &s2, &t2, part); });
+    });
+}
+
+/// The message is the copy of a relay (and is taken off the list: it comes back once).
+fn copy_seen(chat: &str, t: &str) -> bool {
+    let mut c = COPIES_SENT.lock().unwrap();
+    let k = copy_key(t);
+    match c.iter().position(|e| e.0 == chat && e.2 == k) { Some(i) => { c.remove(i); true } None => false }
+}
+
+fn set_hold(sessions: &Sessions, chat: &str, on: bool) { if let Some(s) = sessions.lock().unwrap().get_mut(chat) { s.hold = on; } }
+/// Let the topic go and pass on what waits.
+fn release(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str) { set_hold(sessions, chat, false); dispatch_next(sessions, own, tx, chat); }
+/// The message a turn that ran out of quota left (note retry_msg) back at the head of the queue.
+fn retry_to_queue(chat: &str) {
+    if let Some(m) = store::note(chat)["retry_msg"].as_str().filter(|m| !m.is_empty()).map(String::from) {
+        let mut q = queue_get(chat);
+        q.insert(0, (m, store::note(chat)["turn_user"] == true));
+        queue_set(chat, &q);
+    }
+    store::note_set(chat, "retry_msg", Value::Null);
+    store::note_set(chat, "retry_raw", Value::Null);
+}
 
 /// exterior's own and its event channel, for what reaches a topic from inside exterior (a relay).
 static CORE: Mutex<Option<(Own, Sender<Ev>)>> = Mutex::new(None);
@@ -121,7 +172,7 @@ pub fn drain(max: Duration) -> usize {
     let t = Instant::now();
     loop {
         let left = owed(|o| o.handed.values().filter(|n| **n > 0).count() + o.gathering.len())
-            + INFLIGHT.load(std::sync::atomic::Ordering::SeqCst);
+            + INFLIGHT.load(std::sync::atomic::Ordering::SeqCst) + COPIES_LEFT.load(std::sync::atomic::Ordering::SeqCst);
         if left == 0 || t.elapsed() >= max { return left; }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -749,10 +800,7 @@ pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
             let (sessions, own, tx, t, all) = (sessions.clone(), own.clone(), tx.clone(), target.clone(), all.clone());
             RELAY_IN.lock().unwrap().get_or_insert_with(Inbound::default).push(&target, move || handle(&sessions, &own, &tx, &t, &all, Src::Other));
         }
-        let (s2, o2, t2) = (sessions.clone(), own.clone(), target.clone());
-        RELAY_COPIES.lock().unwrap().get_or_insert_with(Lanes::default).push(&target, move || brief::with_priority(|| 2, || {
-            for part in text::pack(vec![all]) { send(&o2, &s2, &t2, &part); }
-        }));
+        queue_copy(&sessions, &own, &target, &all);
         store::log(&format!("relay {name} -> {to} (in process)"));
         return Ok(text::relayed(to));
     }
@@ -836,7 +884,7 @@ fn refresh(sessions: &Sessions) {
                 if store::note(&chat)["agent"].is_null() {
                     if let Some(first) = store::device(&dev).and_then(|d| d["agents"][0]["name"].as_str().map(String::from)) { store::note_set(&chat, "agent", json!(first)); }
                 }
-                ss.insert(chat.clone(), Session { tid: chat, name, dev, dir, agent: None, gen: 0, pending: false, deleted: false, active: Instant::now(), user: false });
+                ss.insert(chat.clone(), Session { tid: chat, name, dev, dir, agent: None, gen: 0, pending: false, deleted: false, active: Instant::now(), user: false, hold: false });
             }
         }
     }
@@ -991,13 +1039,13 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
     /// held: finished turns' words waiting for the topic's earlier messages to go out; they go before `said`
     /// quiet: the steps of a turn exterior started to carry on after a network error, kept until it is known
     /// whether it got anywhere (dropped if it failed too); worked: the turn has said something or used a tool
-    struct Out { gen: u64, buf: String, last: Instant, said: Vec<String>, since: Option<Instant>, spoke: bool, held: Vec<String>, quiet: Vec<String>, worked: bool }
-    let fresh = |gen| Out { gen, buf: String::new(), last: Instant::now(), said: Vec::new(), since: None, spoke: false, held: Vec::new(), quiet: Vec::new(), worked: false };
+    struct Out { gen: u64, buf: String, last: Instant, said: Vec<String>, since: Option<Instant>, spoke: bool, held: Vec<String>, held_user: bool, quiet: Vec<String>, worked: bool }
+    let fresh = |gen| Out { gen, buf: String::new(), last: Instant::now(), said: Vec::new(), since: None, spoke: false, held: Vec::new(), held_user: false, quiet: Vec::new(), worked: false };
     // a new agent (gen) drops what the old one was still saying, but not a finished turn's words waiting to go out
     let renew = |o: &mut Out, gen: u64| if gen > o.gen {
-        let (held, since) = (std::mem::take(&mut o.held), o.since);
+        let (held, since, hu) = (std::mem::take(&mut o.held), o.since, o.held_user);
         *o = fresh(gen);
-        if !held.is_empty() { o.held = held; o.since = since; }
+        if !held.is_empty() { o.held = held; o.since = since; o.held_user = hu; }
     };
     let merge_now = |tid: &str| window(&sessions)(tid);
     fn settle(o: &mut Out) {
@@ -1041,7 +1089,7 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                 let mut o = match outs.remove(&tid) {
                     Some(o) if o.gen == gen => o,
                     // another agent's: only words held from finished turns are kept
-                    Some(old) => { let mut f = fresh(gen); if !old.held.is_empty() { f.held = old.held; f.since = old.since; } f }
+                    Some(old) => { let mut f = fresh(gen); if !old.held.is_empty() { f.held = old.held; f.since = old.since; f.held_user = old.held_user; } f }
                     None => fresh(gen),
                 };
                 // the steps of a carried-on turn: shown if it got anywhere, dropped if it failed again
@@ -1065,6 +1113,8 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                     store::note_set(&tid, "net_retry", json!(n));
                     if n <= 3 || n % 60 == 0 { store::log(&format!("{tid}: turn cut off ({}), carrying on (#{n})", agents::last_lines(e))); }
                     status_line(&mut lanes, &own, &sessions, &tid, &text::net_retrying(n, &agents::clip(e)), false);
+                    // the second until it is carried on: others wait in the queue (the user's own message ends it)
+                    set_hold(&sessions, &tid, true);
                     let (sessions, own, tx, t) = (sessions.clone(), own.clone(), tx.clone(), tid.clone());
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_secs(1));
@@ -1072,7 +1122,9 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                         let go = store::note(&t)["net_retry"].as_u64() == Some(n)
                             && sessions.lock().unwrap().get(&t).is_some_and(|s| !s.deleted && !s.pending);
                         let user = sessions.lock().unwrap().get(&t).is_some_and(|s| s.user);
+                        set_hold(&sessions, &t, false);
                         if go { handle(&sessions, &own, &tx, &t, text::NET_CONTINUE, Src::Queued(user)); }
+                        else { dispatch_next(&sessions, &own, &tx, &t); }
                     });
                 } else {
                     if tries > 0 {
@@ -1094,6 +1146,8 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                 if behind {
                     let mut s = std::mem::take(&mut o.said);
                     o.held.append(&mut s);
+                    // held words keep the priority of the turn they belong to, whatever runs when they go out
+                    o.held_user |= sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
                     o.spoke = false;
                     o.since = Instant::now().checked_sub(merge_now(&tid)).or(o.since);
                     outs.insert(tid.clone(), o);
@@ -1137,7 +1191,9 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                         let acct = n["resolved"].as_str().or(n["agent"].as_str()).unwrap_or("").to_string();
                         let user = sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
                         let (own, sessions, tx, t, why) = (own.clone(), sessions.clone(), tx.clone(), tid.clone(), why.to_string());
-                        // after the answer: its own thread (reading the usage may take a moment), then the topic's line
+                        // after the answer: its own thread (reading the usage may take a moment), then the topic's line.
+                        // Until it is moved, new messages wait (on the full account they would only fail)
+                        set_hold(&sessions, &t, true);
                         std::thread::spawn(move || rotate(&sessions, &own, &tx, &t, &acct, &why, user));
                     } else if error.is_none() && !stopped {
                         store::note_set(&tid, "fb_tried", Value::Null);
@@ -1230,8 +1286,11 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                             }
                             None => text::exited(&why),
                         };
-                        let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
-                        lanes.push(&tid, move || { send(&own, &sessions, &t, &says); });
+                        { let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
+                          lanes.push(&tid, move || { send(&own, &sessions, &t, &says); }); }
+                        // nothing kept to carry on with (a turn the user had cut short, one already sent again):
+                        // what waits in the queue goes on now, or it would wait for a turn that never ends
+                        if store::note(&tid)["wait_msg"].is_null() { dispatch_next(&sessions, &own, &tx, &tid); }
                     } else if store::note(&tid)["status"] != st::DELETED {
                         set_status(&tid, st::STOPPED);
                         dispatch_next(&sessions, &own, &tx, &tid);
@@ -1253,17 +1312,18 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
         for (_, tid) in ready {
             if handed(&tid) > 0 { continue; }
             let o = outs.get_mut(&tid).unwrap();
+            let held_user = !o.held.is_empty() && o.held_user;
             let mut msgs = take(o);
             if msgs.is_empty() { continue; }
             let first = msgs.remove(0);
             // what did not fit stays first in line for this topic
             if !msgs.is_empty() {
                 // a running turn's go back to what it is saying; a finished one's stay held
-                if sessions.lock().unwrap().get(&tid).is_some_and(|s| s.pending) { o.said = msgs; } else { o.held = msgs; }
+                if sessions.lock().unwrap().get(&tid).is_some_and(|s| s.pending) { o.said = msgs; } else { o.held = msgs; o.held_user = held_user; }
                 o.since = Instant::now().checked_sub(merge(&tid)).or(o.since);
             }
             let sessions_ref = &sessions;
-            let user = sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
+            let user = held_user || sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
             let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
             lanes.push(&tid, move || { deliver_p(&own, &sessions, &t, &first, user); });
             // a finished turn's words: the user is waiting for them
@@ -1343,7 +1403,6 @@ fn run(sessions: Sessions) {
     refresh(&sessions);
     { let (s, o, t) = (sessions.clone(), own.clone(), tx.clone()); std::thread::spawn(move || watcher(s, o, t)); }
     std::thread::spawn(tg_refresher);
-    let resent: HashSet<String> = resend.iter().map(|(t, _)| t.clone()).collect();
     for (tid, msg) in resend {
         send(&own, &sessions, &tid, &text::sys(text::RESTART_RESEND));
         let line = if msg.starts_with('/') { msg } else { text::resent(&msg) };
@@ -1353,7 +1412,8 @@ fn run(sessions: Sessions) {
     // messages that were waiting for a turn that a restart ended: the next goes now
     for n in store::notes() {
         let Some(t) = n["topic"].as_str() else { continue };
-        if n["queue"].is_array() && n["deleted"] != true && !resent.contains(t) { dispatch_next(&sessions, &own, &tx, t); }
+        // (a resent turn makes the topic busy, and dispatch_next leaves it alone; one whose start failed does not)
+        if n["queue"].is_array() && n["deleted"] != true { dispatch_next(&sessions, &own, &tx, t); }
     }
     let mut last = store::state("last_id").as_u64().unwrap_or(0);
     if last == 0 {
@@ -1397,7 +1457,7 @@ fn run(sessions: Sessions) {
             let text = strip_bot_mention(m["text"].as_str().unwrap_or(""));
             let from_user = brief::from_user(m);
             // asked before taking the sessions: it may wait for a send under way
-            if !from_user && mine(&own, &chat, id) { continue; }
+            if !from_user && (mine(&own, &chat, id) || copy_seen(&chat, &text)) { continue; }
             let to_name = {
                 let ss = sessions.lock().unwrap();
                 let Some(s) = ss.get(&chat) else { continue };
@@ -1452,18 +1512,26 @@ fn account_buttons(dev: &Value, cur: &str) -> Result<(String, Value), String> {
 /// Move the topic's claude session from one account to another (copy its record, which lives in the account's
 /// own config folder), resume it there, and re-send the message that ran out of quota, if any.
 fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, dev: Option<Value>, from: &str, to: &str, sid: Option<String>) {
-    let Some(dev) = dev else { send(own, sessions, chat, &text::sys_warn(text::NO_DEVICE)); return };
+    // could not switch: the message goes back to the queue, and the topic carries on as it was
+    let failed = |why: &str| { send(own, sessions, chat, &text::sys_warn(why)); retry_to_queue(chat); release(sessions, own, tx, chat); };
+    let Some(dev) = dev else { failed(text::NO_DEVICE); return };
     // the copy below is a sh script
-    if crate::host::is_local(&dev) && cfg!(windows) { send(own, sessions, chat, &text::sys_warn(text::ACCOUNT_SWITCH_WINDOWS)); return; }
+    if crate::host::is_local(&dev) && cfg!(windows) { failed(text::ACCOUNT_SWITCH_WINDOWS); return; }
     if let Some(id) = &sid {
         let dir = |name: &str| params::get("claude_dir").replace("{name}", name);
         let script = format!("f=$(ls {src}/projects/*/{id}.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] || {{ echo 'no record of {id} under {src}'; exit 3; }}; \
              d={dst}/projects/$(basename \"$(dirname \"$f\")\"); mkdir -p \"$d\" && cp \"$f\" \"$d/\" && {{ [ ! -d \"${{f%.jsonl}}\" ] || cp -R \"${{f%.jsonl}}\" \"$d/\"; }}",
              src = dir(from), dst = dir(to));
-        if let Err(e) = crate::host::run(&dev, &script, 60) { send(own, sessions, chat, &text::sys_warn(&text::account_copy_failed(&e))); return; }
+        match crate::host::run(&dev, &script, 60) {
+            Ok(_) => {}
+            // no record yet (refused at its very first request): the new account simply starts afresh
+            Err(e) if e.contains("no record of") => { store::note_set(chat, "session", Value::Null); }
+            Err(e) => { failed(&text::account_copy_failed(&e)); return; }
+        }
     }
     store::note_set(chat, "resolved", json!(to));
     store::log(&format!("{chat}: account {from} -> {to}"));
+    set_hold(sessions, chat, false);
     let retry = store::note(chat)["retry_msg"].as_str().map(String::from);
     store::note_set(chat, "retry_msg", Value::Null);
     match retry {
@@ -1473,7 +1541,7 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
             store::note_set(chat, "retry_raw", Value::Null);
             handle(sessions, own, tx, chat, &line, Src::Queued(store::note(chat)["turn_user"] == true));
         }
-        None => { send(own, sessions, chat, &text::sys(&text::account_switched(to))); }
+        None => { send(own, sessions, chat, &text::sys(&text::account_switched(to))); dispatch_next(sessions, own, tx, chat); }
     }
 }
 
@@ -1483,7 +1551,7 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
 /// buttons.
 fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &str, why: &str, user: bool) {
     let n = store::note(chat);
-    let Some(dev) = n["device"].as_str().and_then(store::device) else { send(own, sessions, chat, &text::sys_warn(text::NO_DEVICE)); return };
+    let Some(dev) = n["device"].as_str().and_then(store::device) else { send(own, sessions, chat, &text::sys_warn(text::NO_DEVICE)); release(sessions, own, tx, chat); return };
     let mut tried: Vec<String> = n["fb_tried"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
     if !tried.iter().any(|t| t == acct) { tried.push(acct.to_string()); }
     let list_of = n["resolved"].as_str().and_then(|r| store::agent(&dev, r)).filter(|r| r["fallback"].is_string())
@@ -1494,6 +1562,8 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
         Ok(to) => {
             tried.push(to.clone());
             store::note_set(chat, "fb_tried", json!(tried));
+            // the turn that follows is part of this rotation: fb_tried stays (see handle)
+            store::note_set(chat, "rotating", json!(true));
             store::log(&format!("{chat}: {acct} out of quota, moving to {to}"));
             let kind = |a: &str| store::agent(&dev, a).and_then(|r| Kind::parse(r["kind"].as_str().unwrap_or("")));
             let cur_kind = kind(acct).or_else(|| n["agent"].as_str().and_then(kind));
@@ -1507,16 +1577,22 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
                 store::note_set(chat, "retry_raw", json!(true));
                 switch_account(sessions, own, tx, chat, Some(dev), acct, &to, n["session"].as_str().map(String::from));
             } else {
-                store::note_set(chat, "retry_msg", Value::Null);
+                // the context is handed over; the message that ran out of quota follows, first in the queue
+                retry_to_queue(chat);
+                set_hold(sessions, chat, false);
                 send(own, sessions, chat, &text::sys_warn(&text::rotating(acct, why, &to)));
                 handle(sessions, own, tx, chat, &format!("/{OWN}agent {to}"), Src::Queued(user));
+                dispatch_next(sessions, own, tx, chat);
             }
         }
         Err(soonest) => {
+            // tried afresh once the user picks or the quota comes back
+            store::note_set(chat, "fb_tried", Value::Null);
+            store::note_set(chat, "rotating", Value::Null);
             let b = account_buttons(&dev, acct).ok().map(|(_, b)| b);
             send_with(own, sessions, chat, &text::sys_warn(&text::exhausted_all(acct, why, soonest.map(|t| t - store::now() as i64))), b);
             // the user picks by hand (or waits): what waited for this turn goes on meanwhile
-            dispatch_next(sessions, own, tx, chat);
+            release(sessions, own, tx, chat);
         }
     }
 }
@@ -1759,6 +1835,7 @@ fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
             if store::now().saturating_sub(n["wait_since"].as_u64().unwrap_or(0)) > max {
                 store::log(&format!("{}: device did not come back in time, giving up", n["name"]));
                 store::note_set(&tid, "wait_msg", Value::Null);
+                dispatch_next(&sessions, &own, &tx, &tid);
                 continue;
             }
             let dev = n["device"].as_str().unwrap_or("").to_string();
@@ -1819,6 +1896,7 @@ fn agent_names(dev: &str) -> Vec<String> {
 fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str, src: Src) {
     let mut src = src;
     let mut plain = false;
+    let mut kick = false;
     let mut reply: Option<String> = None;
     let mut reply_buttons: Option<Value> = None;
     let mut reply_raw = false;
@@ -1833,7 +1911,11 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
         let t = msg.trim();
         // anything but exterior's own carrying on (a message from the user, /exterior_stop) ends the automatic retries
         let retried = store::note(chat)["net_retry"].as_u64().unwrap_or(0);
-        if retried > 0 && t != text::NET_CONTINUE { store::note_set(chat, "net_retry", Value::Null); }
+        if retried > 0 && t != text::NET_CONTINUE {
+            store::note_set(chat, "net_retry", Value::Null);
+            // the second before carrying on is over too; on /exterior_stop what waits goes on (below)
+            if s.hold && !s.pending { s.hold = false; kick = true; }
+        }
         let n = store::note(chat);
         let cur = n["agent"].as_str().unwrap_or("").to_string();
         let dev = store::device(&s.dev);
@@ -1974,8 +2056,12 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
         // go back to the queue, right after his
         if plain && !matches!(src, Src::Queued(_)) {
             let user = src.user();
-            if s.pending && s.agent.is_some() {
-                if user && !s.user {
+            // held (being moved to another account): it waits, and goes once the move is done
+            if s.hold && !s.pending { queue_add(chat, msg, user); say = None; }
+            else if s.pending && s.agent.is_some() {
+                // he wrote again while his first message waits for the background turn to stop: it joins the queue
+                if user && !s.user && queue_get(chat).first().is_some_and(|e| e.1) { queue_add(chat, msg, true); say = None; }
+                else if user && !s.user {
                     let cut: Vec<String> = store::note(chat)["turn_msgs"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)).collect();
                     store::note_set(chat, "turn_msgs", Value::Null);
                     store::note_set(chat, "turn_msg", Value::Null);
@@ -1987,15 +2073,26 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                     store::log(&format!("{}: the user cuts a background turn short", s.name));
                     if let Some(a) = s.agent.as_mut() { a.stop(); }
                     say = None;
-                    // an agent that does not stop: his message goes to it all the same, as before
-                    let (sessions, own, tx, chat, m, gen) = (sessions.clone(), own.clone(), tx.clone(), chat.to_string(), msg.to_string(), s.gen);
+                    // an agent that does not stop: its process is ended; the queue goes on with a new one, which
+                    // resumes the session (never pushed into the background turn still running)
+                    let (sessions, own, tx, chat, gen) = (sessions.clone(), own.clone(), tx.clone(), chat.to_string(), s.gen);
                     std::thread::spawn(move || {
                         std::thread::sleep(PREEMPT_WAIT);
-                        let stuck = sessions.lock().unwrap().get(&chat).is_some_and(|s| s.pending && s.gen == gen);
-                        if stuck && queue_get(&chat).first().is_some_and(|e| e.0 == m && e.1) {
-                            queue_pop(&chat);
-                            store::log(&format!("{chat}: the background turn did not stop; the user's message goes to it as it runs"));
-                            handle(&sessions, &own, &tx, &chat, &m, Src::Queued(true));
+                        let ended = {
+                            let mut ss = sessions.lock().unwrap();
+                            match ss.get_mut(&chat) {
+                                Some(s) if s.pending && s.gen == gen => {
+                                    if let Some(a) = s.agent.as_mut() { a.kill(); }
+                                    s.agent = None; s.gen += 1; s.pending = false;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if ended {
+                            store::log(&format!("{chat}: the background turn did not stop; its process is ended"));
+                            set_status(&chat, st::STOPPED);
+                            dispatch_next(&sessions, &own, &tx, &chat);
                         }
                     });
                 } else if !user || !s.user {
@@ -2017,7 +2114,12 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
             }
             if let Some(a) = s.agent.as_mut() {
                 // a new turn takes who started it; a message joining the running one keeps it
-                if !s.pending { s.user = src.user(); store::note_set(chat, "turn_user", json!(s.user)); }
+                if !s.pending {
+                    s.user = src.user();
+                    store::note_set(chat, "turn_user", json!(s.user));
+                    // accounts tried for lack of quota count only within one rotation
+                    if store::note(chat)["rotating"] == true { store::note_set(chat, "rotating", Value::Null); } else { store::note_set(chat, "fb_tried", Value::Null); }
+                }
                 s.pending = true;
                 if let Err(e) = a.say(&line) { s.pending = false; reply = Some(text::say_failed(&e)); }
                 else if transfer.is_some() { set_status(chat, st::MOVING); }
@@ -2031,6 +2133,7 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
     }
     if let Some((_, want)) = &transfer { send(own, sessions, chat, &text::sys(&text::transferring(want))); }
     if let Some(r) = reply { let r = if reply_raw { r } else { text::as_sys(&r) }; send_with(own, sessions, chat, &r, reply_buttons); }
+    if kick { dispatch_next(sessions, own, tx, chat); }
     if let Some((c, kind, name, arg)) = ctl {
         let (own, sessions, chat) = (own.clone(), sessions.clone(), chat.to_string());
         std::thread::spawn(move || {
@@ -2421,7 +2524,7 @@ mod lane_tests {
         let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
         for (t, pending) in ts {
             sessions.lock().unwrap().insert(t.to_string(), Session { tid: t.to_string(), name: t.to_string(), dev: "here".into(), dir: dir.display().to_string(),
-                agent: None, gen: 1, pending: *pending, deleted: false, active: Instant::now(), user: false });
+                agent: None, gen: 1, pending: *pending, deleted: false, active: Instant::now(), user: false, hold: false });
         }
         *LIVE.lock().unwrap() = Some(sessions.clone());
         let (tx, rx) = channel();
@@ -2644,6 +2747,60 @@ mod lane_tests {
         assert_eq!(pick_fallback(&dev, &list, &tried, &u, &none, now), Err(Some(now + 100)));
         // the priorities
         assert_eq!((prio(true, "答"), prio(true, "<details>x"), prio(false, "答"), prio(false, "<details>x")), (0, 1, 1, 2));
+    }
+
+    #[test]
+    fn relay_copies_hold_nothing_back() {
+        let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir();
+        let got: Got = Arc::default();
+        let port = fake_brief(&got);
+        store::set_config(&json!({"brief": {"url": format!("http://127.0.0.1:{port}"), "key": crate::crypt::seal("k")},
+            "params": {"tg_gap_ms": "300", "merge_s": "0", "pause_ms": "0"},
+            "devices": [{"name": "here", "host": "local", "infra": dir.join("no-knowledge").display().to_string()}]}));
+        let (sessions, tx) = topics(&dir, &[("tgbot:hub2", false)]);
+        let own: Own = Arc::default();
+        // copies waiting in line do not count as the topic having something to send: its answer is not held back
+        for i in 0..5 { queue_copy(&sessions, &own, "tgbot:hub2", &format!("Sub → 留痕 {i}")); }
+        assert_eq!(handed("tgbot:hub2"), 0);
+        assert!(COPIES_LEFT.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        tx.send(done("tgbot:hub2", "回 Yao")).unwrap();
+        wait(&|| of(&got, "tgbot:hub2").iter().any(|m| m == "回 Yao"));
+        let hub = of(&got, "tgbot:hub2");
+        let at = hub.iter().position(|m| m == "回 Yao").unwrap();
+        assert!(at < 5, "{hub:?}");
+        wait(&|| COPIES_LEFT.load(std::sync::atomic::Ordering::SeqCst) == 0);
+        // a copy that comes back is known, once
+        assert!(copy_seen("tgbot:hub2", "Sub → 留痕 4"));
+        assert!(!copy_seen("tgbot:hub2", "Sub → 留痕 4"));
+        assert!(!copy_seen("tgbot:other", "Sub → 留痕 3"));
+    }
+
+    #[test]
+    fn the_queue_goes_on_when_the_agent_exits_or_is_released() {
+        let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir();
+        let got: Got = Arc::default();
+        let port = fake_brief(&got);
+        store::set_config(&json!({"brief": {"url": format!("http://127.0.0.1:{port}"), "key": crate::crypt::seal("k")},
+            "params": {"tg_gap_ms": "0", "merge_s": "0", "pause_ms": "0"},
+            "devices": [{"name": "here", "host": "local", "infra": dir.join("no-knowledge").display().to_string()}]}));
+        let (sessions, tx) = topics(&dir, &[("tgbot:ex", true), ("tgbot:hold", false)]);
+        // a background turn the user cut short exits without its Done: what waits is not stuck
+        store::note_set("tgbot:ex", "turn_msg", Value::Null);
+        queue_set("tgbot:ex", &[("Yao 的话".into(), true), ("后台续".into(), false)]);
+        tx.send(Ev::Exited { tid: "tgbot:ex".into(), gen: 1, why: "killed".into() }).unwrap();
+        wait(&|| queue_get("tgbot:ex").len() < 2);
+        assert_eq!(queue_get("tgbot:ex").first().map(|e| e.0.clone()), Some("后台续".into()));
+        // a held topic (moving to another account) keeps its queue until it is released
+        let own: Own = Arc::default();
+        queue_set("tgbot:hold", &[("等着".into(), false)]);
+        set_hold(&sessions, "tgbot:hold", true);
+        dispatch_next(&sessions, &own, &tx, "tgbot:hold");
+        assert_eq!(queue_get("tgbot:hold").len(), 1);
+        release(&sessions, &own, &tx, "tgbot:hold");
+        wait(&|| queue_get("tgbot:hold").is_empty());
+        assert!(queue_get("tgbot:hold").is_empty());
     }
 
     #[test]

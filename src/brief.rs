@@ -140,10 +140,11 @@ thread_local! {
 
 /// Run `f` with this thread's posts at the priority `prio()` says (0, 1 or 2).
 pub fn with_priority<T>(prio: impl Fn() -> u8 + 'static, f: impl FnOnce() -> T) -> T {
-    struct Reset;
-    impl Drop for Reset { fn drop(&mut self) { URGENT.with(|u| *u.borrow_mut() = None); } }
-    URGENT.with(|u| *u.borrow_mut() = Some(Box::new(prio)));
-    let _r = Reset;
+    // nested: the outer priority comes back afterwards (not "none", which would be P0)
+    struct Reset(Option<Box<dyn Fn() -> u8>>);
+    impl Drop for Reset { fn drop(&mut self) { let prev = self.0.take(); URGENT.with(|u| *u.borrow_mut() = prev); } }
+    let prev = URGENT.with(|u| u.borrow_mut().replace(Box::new(prio)));
+    let _r = Reset(prev);
     f()
 }
 
@@ -366,6 +367,9 @@ mod tests {
         // P0 goes before everything, with no giving way to the others, and does not count towards STARVE
         assert_eq!(line_up(&["l1", "u1", "p1", "u2", "p2", "p3", "p4", "u3", "u4"], none), vec!["p1", "p2", "p3", "p4", "u1", "u2", "u3", "l1", "u4"]);
         assert!(queue().waiting.is_empty());
+        // nested priorities: the outer one comes back afterwards
+        with_priority(|| 2, || { with_priority(|| 1, || assert_eq!(priority(), 1)); assert_eq!(priority(), 2); });
+        assert_eq!(priority(), 0);
         // a post that must not wait gets a slot only when it is free
         queue().next = None;
         assert!(slot(false));
