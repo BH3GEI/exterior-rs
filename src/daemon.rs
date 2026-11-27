@@ -672,6 +672,25 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
             if let Some(s) = LIVE.lock().unwrap().clone() { refresh(&s); }
             Ok(text::topic_opened(name, v["chat"].as_str().unwrap_or("?"), v["link"].as_str().unwrap_or("")))
         }
+        // `exterior topic agent <话题> <agent>`: switch a topic's agent as the user would with /exterior_agent (the
+        // context is handed over); only between turns, so a running turn is never cut off
+        "agent" => {
+            let (topic, want) = name.rsplit_once(char::is_whitespace).map(|(t, a)| (t.trim(), a.trim())).ok_or(text::TOPIC_USAGE)?;
+            let to = alias(topic);
+            let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+            let (own, tx) = CORE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+            let chat = {
+                let ss = sessions.lock().unwrap();
+                let s = ss.values().find(|t| !t.deleted && (t.name == to || t.tid == to)).ok_or_else(|| text::relay_to_unknown(&to, ""))?;
+                if s.pending || s.hold { return Err(text::topic_busy(&to)); }
+                s.tid.clone()
+            };
+            let dev = store::note(&chat)["device"].as_str().and_then(store::device);
+            if dev.as_ref().and_then(|d| store::agent(d, want)).is_none() { return Err(text::no_such_agent(want, &agent_names(store::note(&chat)["device"].as_str().unwrap_or("")).join("、"))); }
+            if store::note(&chat)["agent"].as_str() == Some(want) { return Ok(text::already_agent(want)); }
+            handle(&sessions, &own, &tx, &chat, &format!("/{OWN}agent {want}"), Src::User);
+            Ok(text::topic_agent_set(&to, want))
+        }
         "close" => {
             let to = alias(name);
             let chat = if to.starts_with(brief::TOPIC_PREFIX) { to.clone() } else {
