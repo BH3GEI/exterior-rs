@@ -18,6 +18,7 @@ pub const PARAMS: &[Param] = &[
     Param { key: "relay_mark", label: "会话之间转发消息的分隔符", default: "→" },
     Param { key: "pick_mark", label: "启动命令选定账号时输出的前缀", default: "→" },
     Param { key: "claude_args", label: "claude 的额外启动参数", default: "--dangerously-skip-permissions" },
+    Param { key: "claude_model_rules", label: "按模型给 claude 加的启动参数和环境变量：「模型名前缀 => 参数 KEY=值」，多条用 || 隔开（如 xx/ => --tools Bash,Read CLAUDE_CODE_AUTO_COMPACT_WINDOW=131072）；话题用 /model 或 exterior topic model 换到另一条规则时，回合之间自动重启 claude", default: "" },
     Param { key: "claude_fixed_args", label: "claude 的固定启动参数（让子 agent 的话也转发出来，exterior 折叠显示；--system-prompt-snapshot off：续接会话时用当前的启动说明，claude 默认沿用会话第一次请求时记下的系统提示）", default: "--forward-subagent-text --system-prompt-snapshot off" },
     Param { key: "agent_env", label: "给所有 agent 的环境变量（KEY=值，空格隔开；默认关掉 claude 的自动记忆）", default: "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1" },
     Param { key: "codex_auto_approve", label: "codex 发来审批请求时自动同意（1 同意，0 拒绝）", default: "1" },
@@ -66,7 +67,7 @@ pub fn num(key: &str) -> u64 {
 /// A setting that is a list of command-line arguments, split at spaces.
 /// The settings that let the agents run unattended (permissions, approvals, sandbox, fixed arguments, environment):
 /// shown together on the settings page.
-pub const UNATTENDED: &[&str] = &["claude_args", "claude_fixed_args", "claude_thinking", "agent_env", "codex_approval", "codex_sandbox",
+pub const UNATTENDED: &[&str] = &["claude_args", "claude_model_rules", "claude_fixed_args", "claude_thinking", "agent_env", "codex_approval", "codex_sandbox",
                                   "codex_auto_approve", "agy_args", "agy_auto_allow"];
 
 pub fn args(key: &str) -> Vec<String> { get(key).split_whitespace().map(String::from).collect() }
