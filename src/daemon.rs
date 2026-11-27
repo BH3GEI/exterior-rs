@@ -1893,10 +1893,17 @@ fn due(list: &[Sched], abs_min: i64, fired: &Value) -> Vec<(String, i64, String,
 
 fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     let list = schedules(&params::get("schedules"));
-    if list.is_empty() { return; }
+    if list.is_empty() { if store::state("schedules").as_object().is_some_and(|o| !o.is_empty()) { store::set_state("schedules", json!({})); } return; }
     let local = store::now() as i64 + crate::web::offset();
     let mut fired = store::state("schedules");
     if !fired.is_object() { fired = json!({}); }
+    // what fired is kept only for schedules that still exist: a removed one leaves nothing behind
+    let keys: HashSet<&str> = list.iter().map(|s| s.key.as_str()).collect();
+    if let Some(o) = fired.as_object_mut() {
+        let n = o.len();
+        o.retain(|k, _| keys.contains(k.as_str()));
+        if o.len() != n { store::set_state("schedules", fired.clone()); }
+    }
     for (key, mark, topic, content, repeating) in due(&list, local.div_euclid(60), &fired) {
         fired[&key] = json!(mark);
         store::set_state("schedules", fired.clone());
