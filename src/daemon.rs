@@ -2282,15 +2282,7 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
             let arg = chosen(chat, orig, &arg).unwrap_or(arg.clone());
             // claude's /model only lasts for its process: kept, so a restart (which resumes) uses it again
             if cur_kind == Some(Kind::Claude) && orig == "model" && !arg.is_empty() {
-                let before = store::note(chat)["model"].as_str().unwrap_or("").to_string();
                 store::note_set(chat, "model", if arg == "default" { Value::Null } else { json!(arg) });
-                // a model with other start arguments or environment (claude_model_rules): between turns the
-                // process starts again (resuming), so they apply now; mid-turn they apply at its next start
-                let after = if arg == "default" { "" } else { arg.as_str() };
-                if !s.pending && agents::model_rule(&before) != agents::model_rule(after) {
-                    if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); }
-                    if s.agent.is_some() { s.agent = None; s.gen += 1; store::log(&format!("{}: model rule changed, restarting", s.name)); }
-                }
             }
             say = Some(format!("/{orig}{}{arg}", if arg.is_empty() { "" } else { " " }));
         } else {
@@ -2655,17 +2647,6 @@ mod tests {
         assert_eq!(near_names("主协调", &names), vec!["主协调 A", "主协调 B"]);
         assert_eq!(near_names("exterior", &names), vec!["exterior 开发"]);
         assert!(near_names("完全无关", &names).is_empty());
-    }
-    #[test]
-    fn model_rules() {
-        let spec = "inkling/ => --tools Bash,Read,Write,Edit CLAUDE_CODE_AUTO_COMPACT_WINDOW=131072 || kimi/ => X_Y=1";
-        let (a, e) = agents::model_rule_in(spec, "inkling/inkling-2-mini");
-        assert_eq!(a, vec!["--tools", "Bash,Read,Write,Edit"]);
-        assert_eq!(e, vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW".to_string(), "131072".to_string())]);
-        assert_eq!(agents::model_rule_in(spec, "kimi/k2").1.len(), 1);
-        assert_eq!(agents::model_rule_in(spec, "auto"), (vec![], vec![]));
-        assert_eq!(agents::model_rule_in(spec, ""), (vec![], vec![]));
-        assert_eq!(agents::model_rule_in("", "inkling/x"), (vec![], vec![]));
     }
     #[test]
     fn schedule_times() {

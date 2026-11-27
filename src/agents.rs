@@ -143,25 +143,6 @@ fn env(spec: &Spec) -> Vec<(String, String)> {
     e
 }
 
-/// The claude_model_rules setting: "模型名前缀 => 参数和环境变量 || …". A claude started with a model that starts with
-/// the prefix also gets those arguments (e.g. --tools Bash,Read) and environment variables (KEY=value words, e.g.
-/// CLAUDE_CODE_AUTO_COMPACT_WINDOW=131072): the first rule that matches.
-pub fn model_rule(model: &str) -> (Vec<String>, Vec<(String, String)>) {
-    model_rule_in(&params::get("claude_model_rules"), model)
-}
-pub fn model_rule_in(spec: &str, model: &str) -> (Vec<String>, Vec<(String, String)>) {
-    let (mut args, mut env) = (vec![], vec![]);
-    if model.is_empty() { return (args, env); }
-    let Some(rest) = spec.split("||").filter_map(|r| r.split_once("=>")).find(|(p, _)| !p.trim().is_empty() && model.starts_with(p.trim())).map(|(_, r)| r) else { return (args, env) };
-    for w in rest.split_whitespace() {
-        match w.split_once('=') {
-            Some((k, v)) if !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') => env.push((k.to_string(), v.to_string())),
-            _ => args.push(w.to_string()),
-        }
-    }
-    (args, env)
-}
-
 /// The agent_env setting ("KEY=value KEY2=value"), given to every agent exterior starts.
 fn agent_env() -> Vec<(String, String)> {
     params::args("agent_env").iter().filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -250,10 +231,7 @@ impl Agent {
     }
 
     fn spawn(&mut self, args: Vec<String>) -> Result<(std::process::ChildStdout, Arc<Mutex<String>>), String> {
-        let mut e = env(&self.spec);
-        // claude: the environment of the topic's model's rule (claude_model_rules)
-        if self.kind == Kind::Claude { e.extend(model_rule(crate::store::note(&self.spec.tid)["model"].as_str().unwrap_or("")).1); }
-        let mut c = crate::host::agent(&self.spec.dev, &self.spec.dir, &refs(&e), &self.spec.command, &args);
+        let mut c = crate::host::agent(&self.spec.dev, &self.spec.dir, &refs(&env(&self.spec)), &self.spec.command, &args);
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
         *self.stdin.lock().unwrap() = child.stdin.take();
         let out = child.stdout.take().unwrap();
@@ -278,8 +256,6 @@ impl Agent {
         // resume say "default" all the same, or claude goes on with the model the conversation last used
         // ("default" is the one the settings give, project settings included)
         let picked = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
-        // the rule for that model (claude_model_rules): its arguments; its environment is given in spawn
-        args.extend(model_rule(picked.as_deref().unwrap_or("")).0);
         if let Some(m) = picked.or_else(|| self.spec.resume.as_ref().map(|_| "default".to_string())) { args.push("--model".into()); args.push(m); }
         // claude leaves its thinking out unless asked; the summaries Anthropic's API gives are shown as steps
         args.extend(params::args("claude_fixed_args"));
