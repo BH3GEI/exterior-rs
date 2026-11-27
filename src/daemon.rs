@@ -691,6 +691,23 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
             handle(&sessions, &own, &tx, &chat, &format!("/{OWN}agent {want}"), Src::User);
             Ok(text::topic_agent_set(&to, want))
         }
+        // `exterior topic model <话题> <模型>`: as the user's /model in that topic (claude keeps it in the note, so a
+        // restart uses it again); only between turns, like `topic agent`
+        "model" => {
+            let (topic, want) = name.rsplit_once(char::is_whitespace).map(|(t, m)| (t.trim(), m.trim())).ok_or(text::TOPIC_USAGE)?;
+            if topic.is_empty() || want.is_empty() { return Err(text::TOPIC_USAGE.into()); }
+            let to = topic.to_string();
+            let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+            let (own, tx) = CORE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+            let chat = {
+                let ss = sessions.lock().unwrap();
+                let s = ss.values().find(|t| !t.deleted && (t.name == to || t.tid == to)).ok_or_else(|| text::relay_to_unknown(&to, ""))?;
+                if s.pending || s.hold { return Err(text::topic_busy(&to)); }
+                s.tid.clone()
+            };
+            handle(&sessions, &own, &tx, &chat, &format!("/model {want}"), Src::User);
+            Ok(text::topic_model_set(&to, want))
+        }
         "close" => {
             let to = name.to_string();
             let chat = if to.starts_with(brief::TOPIC_PREFIX) { to.clone() } else {
