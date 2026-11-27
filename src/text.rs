@@ -286,7 +286,9 @@ pub fn file_too_big(len: usize, more: bool, max: usize) -> String {
         if more { "大于" } else { "" }, if more { mb(len - 1) } else { mb(len) }, max >> 20)
 }
 pub fn relay_from_unknown(from: &str) -> String { format!("exterior 不认识发送方话题「{from}」（`exterior send` 要在 exterior 启动的 agent 中运行）") }
-pub fn relay_to_unknown(to: &str, names: &str) -> String { format!("没有名为「{to}」的话题。现有话题：{names}") }
+pub fn relay_to_unknown(to: &str, near: &str) -> String {
+    if near.is_empty() { format!("没有名为「{to}」的话题，没有发送。") } else { format!("没有名为「{to}」的话题，没有发送。相近的话题：{near}") }
+}
 pub const RELAY_EMPTY: &str = "内容为空";
 pub fn relayed(to: &str) -> String { format!("已发送到「{to}」") }
 pub const NOT_READY: &str = "exterior 尚未就绪";

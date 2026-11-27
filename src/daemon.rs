@@ -437,7 +437,7 @@ pub fn watch(from: &str, chat: &str, on: bool) -> Result<String, String> {
     let batch_now = store::note(from)["watch_batch"].as_u64().unwrap_or(0);
     // "--flush [topic]": what that topic's batch has gathered goes to it now, without waiting for --batch
     if let Some(rest) = chat.trim().strip_prefix("--flush") {
-        let want = alias(rest.trim());
+        let want = rest.trim().to_string();
         let tid = if want.is_empty() { from.to_string() } else {
             sessions.lock().unwrap().values().find(|t| !t.deleted && (t.name == want || t.tid == want)).map(|t| t.tid.clone()).ok_or_else(|| text::relay_to_unknown(&want, ""))?
         };
@@ -676,7 +676,7 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
         // context is handed over); only between turns, so a running turn is never cut off
         "agent" => {
             let (topic, want) = name.rsplit_once(char::is_whitespace).map(|(t, a)| (t.trim(), a.trim())).ok_or(text::TOPIC_USAGE)?;
-            let to = alias(topic);
+            let to = topic.to_string();
             let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
             let (own, tx) = CORE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
             let chat = {
@@ -692,7 +692,7 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
             Ok(text::topic_agent_set(&to, want))
         }
         "close" => {
-            let to = alias(name);
+            let to = name.to_string();
             let chat = if to.starts_with(brief::TOPIC_PREFIX) { to.clone() } else {
                 let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
                 let ss = sessions.lock().unwrap();
@@ -782,8 +782,7 @@ fn urlenc(s: &str) -> String {
 
 pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
     let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
-    let to = alias(to.trim());
-    let to = to.as_str();
+    let to = to.trim();
     // a topic opened a moment ago (an agent handing off a task) is not in the list until the next refresh: do it now
     if !sessions.lock().unwrap().values().any(|t| !t.deleted && (t.name == to || t.tid == to)) { refresh(&sessions); }
     let (name, dev, dir, target, names) = {
@@ -791,9 +790,10 @@ pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
         let s = ss.get(from).filter(|s| !s.deleted).ok_or_else(|| text::relay_from_unknown(from))?;
         let target = ss.values().find(|t| !t.deleted && (t.name == to || t.tid == to)).map(|t| t.tid.clone());
         let names: Vec<String> = ss.values().filter(|t| !t.deleted).map(|t| t.name.clone()).collect();
-        (s.name.clone(), s.dev.clone(), s.dir.clone(), target, names.join("、"))
+        (s.name.clone(), s.dev.clone(), s.dir.clone(), target, names)
     };
-    let target = target.or_else(|| to.contains(':').then(|| to.to_string())).ok_or_else(|| text::relay_to_unknown(to, &names))?;
+    // a name no topic has is an error, with the names close to it: nothing is sent anywhere by guess
+    let target = target.or_else(|| to.contains(':').then(|| to.to_string())).ok_or_else(|| text::relay_to_unknown(to, &near_names(to, &names).join("、")))?;
     if body.trim().is_empty() { return Err(text::RELAY_EMPTY.into()); }
     let own: Own = Arc::new(Mutex::new(HashSet::new()));
     // a file mark whose file is not there is text (an example of the syntax, say): it goes as it was written. Files
@@ -884,7 +884,12 @@ fn refresh(sessions: &Sessions) {
         }
         if let Some(l) = t["link"].as_str() { if store::note(&chat)["link"].as_str() != Some(l) && store::note(&chat)["topic"].is_string() { store::note_set(&chat, "link", json!(l)); } }
         match ss.get_mut(&chat) {
-            Some(s) => if s.name != name { store::log(&format!("renamed {} -> {name}", s.name)); s.name = name.clone(); store::note_set(&chat, "name", json!(name)); },
+            Some(s) => if s.name != name {
+                store::log(&format!("renamed {} -> {name}", s.name));
+                migrate_name(&s.name, &name);
+                s.name = name.clone();
+                store::note_set(&chat, "name", json!(name));
+            },
             None => {
                 let n = store::note(&chat);
                 let dev = n["device"].as_str().map(String::from).filter(|d| store::device(d).is_some())
@@ -1664,12 +1669,58 @@ fn pick_fallback(dev: &Value, list: &[String], tried: &[String], usage: &HashMap
 /// passes it on.
 const SCHEDULE_LATE: i64 = 120;
 
-/// A topic's old name, kept as an alias after it was renamed (topic_aliases "old=new；old2=new2"), as its new name.
-pub fn alias(name: &str) -> String { alias_in(&params::get("topic_aliases"), name) }
+/// A topic was renamed: every setting that names it (schedules, topic_roles, global_topic) is changed to the new name,
+/// so nothing goes by the old one. Topics are otherwise kept by their chat id (notes, watches, queues), which a rename
+/// does not change. Names inside a setting are matched whole (a schedule's topic field, a role's topic).
+fn migrate_name(old: &str, new: &str) {
+    let mut c = store::config();
+    if !c["params"].is_object() { return; }
+    let mut changed = vec![];
+    if c["params"]["global_topic"].as_str() == Some(old) { c["params"]["global_topic"] = json!(new); changed.push("global_topic"); }
+    if let Some(r) = c["params"]["topic_roles"].as_str() {
+        let n = rename_in_roles(r, old, new);
+        if n != r { c["params"]["topic_roles"] = json!(n); changed.push("topic_roles"); }
+    }
+    if let Some(s) = c["params"]["schedules"].as_str() {
+        let n = rename_in_schedules(s, old, new);
+        if n != s { c["params"]["schedules"] = json!(n); changed.push("schedules"); }
+    }
+    if !changed.is_empty() {
+        store::set_config(&c);
+        store::log(&format!("renamed {old} -> {new}: updated {}", changed.join(", ")));
+    }
+}
 
-fn alias_in(spec: &str, name: &str) -> String {
-    spec.split(['；', ';', '\n']).filter_map(|p| p.split_once('=')).find(|(old, _)| old.trim() == name.trim())
-        .map(|(_, new)| new.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| name.trim().to_string())
+fn rename_in_roles(spec: &str, old: &str, new: &str) -> String {
+    spec.split(['；', ';', '\n']).filter(|p| !p.trim().is_empty())
+        .map(|p| match p.split_once('=') { Some((t, r)) if t.trim() == old => format!("{new}={}", r.trim()), _ => p.trim().to_string() })
+        .collect::<Vec<_>>().join("；")
+}
+
+fn rename_in_schedules(spec: &str, old: &str, new: &str) -> String {
+    spec.split("||").map(|e| e.trim()).filter(|e| !e.is_empty()).map(|e| {
+        let mut f = e.splitn(3, '|');
+        match (f.next(), f.next(), f.next()) {
+            (Some(at), Some(t), Some(body)) if t.trim() == old => format!("{at}|{new}|{body}"),
+            _ => e.to_string(),
+        }
+    }).collect::<Vec<_>>().join(" || ")
+}
+
+/// Topic names close to one that does not exist: those that contain it or are contained in it, else those that share
+/// most of its characters.
+fn near_names(want: &str, names: &[String]) -> Vec<String> {
+    let w = want.trim().to_lowercase();
+    let mut near: Vec<String> = names.iter().filter(|n| { let l = n.to_lowercase(); !w.is_empty() && (l.contains(&w) || w.contains(&l)) }).cloned().collect();
+    if near.is_empty() {
+        let wc: HashSet<char> = w.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut scored: Vec<(usize, &String)> = names.iter().map(|n| (n.to_lowercase().chars().filter(|c| wc.contains(c)).collect::<HashSet<_>>().len(), n))
+            .filter(|(k, _)| *k * 2 >= wc.len().max(1)).collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        near = scored.into_iter().map(|(_, n)| n.clone()).collect();
+    }
+    near.truncate(8);
+    near
 }
 
 /// `exterior schedule list | add <HH:MM> <话题名> <内容> | rm <编号>`: the schedules setting, read and written directly
@@ -1687,11 +1738,8 @@ pub fn schedule_cmd(what: &str, rest: &str) -> Result<String, String> {
         "list" | "" => Ok(text::schedule_list(&entries)),
         "add" => {
             let names: Vec<String> = LIVE.lock().unwrap().clone().map(|s| s.lock().unwrap().values().filter(|t| !t.deleted).map(|t| t.name.clone()).collect()).unwrap_or_default();
-            let (at, topic, body) = schedule_parse(rest, &names, &|n| alias(n)).ok_or(text::SCHEDULE_USAGE)?;
-            if !names.contains(&topic) {
-                let near: Vec<&String> = names.iter().filter(|n| n.contains(topic.as_str()) || topic.contains(n.as_str())).take(8).collect();
-                return Err(text::schedule_no_topic(&topic, &near.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")));
-            }
+            let (at, topic, body) = schedule_parse(rest, &names).ok_or(text::SCHEDULE_USAGE)?;
+            if !names.contains(&topic) { return Err(text::schedule_no_topic(&topic, &near_names(&topic, &names).join("、"))); }
             if body.contains("||") { return Err(text::SCHEDULE_BARS.into()); }
             let e = format!("{at}|{topic}|{body}");
             if schedules(&e).is_empty() { return Err(text::SCHEDULE_USAGE.into()); }
@@ -1711,9 +1759,9 @@ pub fn schedule_cmd(what: &str, rest: &str) -> Result<String, String> {
     }
 }
 
-/// "07:30 exterior 开发 内容…" → ("07:30", topic, content). The topic is the longest known topic name (or old name)
-/// the rest starts with, since names may have spaces; else the first word. Old names become the current name.
-fn schedule_parse(s: &str, names: &[String], alias: &dyn Fn(&str) -> String) -> Option<(String, String, String)> {
+/// "07:30 exterior 开发 内容…" → ("07:30", topic, content). The topic is the longest known topic name the rest starts
+/// with, since names may have spaces; else the first word.
+fn schedule_parse(s: &str, names: &[String]) -> Option<(String, String, String)> {
     let s = s.trim();
     let (at, rest) = s.split_once(char::is_whitespace)?;
     let (h, m) = at.split_once(':')?;
@@ -1721,13 +1769,12 @@ fn schedule_parse(s: &str, names: &[String], alias: &dyn Fn(&str) -> String) -> 
     if h > 23 || m > 59 { return None; }
     let rest = rest.trim_start();
     let mut known: Vec<String> = names.to_vec();
-    known.extend(params::get("topic_aliases").split(['；', ';', '\n']).filter_map(|p| p.split_once('=')).map(|(o, _)| o.trim().to_string()));
     known.sort_by_key(|n| std::cmp::Reverse(n.len()));
     let (topic, body) = known.iter().filter(|n| !n.is_empty())
         .find_map(|n| rest.strip_prefix(n.as_str()).filter(|b| b.starts_with(char::is_whitespace)).map(|b| (n.clone(), b.trim().to_string())))
         .or_else(|| rest.split_once(char::is_whitespace).map(|(t, b)| (t.to_string(), b.trim().to_string())))?;
     if body.is_empty() { return None; }
-    Some((format!("{h:02}:{m:02}"), alias(&topic), body))
+    Some((format!("{h:02}:{m:02}"), topic, body))
 }
 
 fn schedules(spec: &str) -> Vec<(i64, String, String)> {
@@ -1757,12 +1804,11 @@ fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     for (key, topic, content) in due(&list, local % 86400 / 60, local / 86400, &fired) {
         fired[&key] = json!(local / 86400);
         store::set_state("schedules", fired.clone());
-        let topic = alias(&topic);
         let tid = sessions.lock().unwrap().values().find(|s| !s.deleted && s.name == topic).map(|s| s.tid.clone());
         let Some(tid) = tid else { store::log(&format!("schedule: no topic named {topic}")); continue };
         store::log(&format!("schedule -> {topic}: {}", content.chars().take(60).collect::<String>()));
         send(own, sessions, &tid, &text::sys(&text::scheduled(&content)));
-        // a scheduled turn is a turn like any other: an idle compaction may follow it (dream has no other)
+        // a scheduled turn is a turn like any other: an idle compaction may follow it (some topics have no other)
         store::note_set(&tid, "idle_compact_wait", Value::Null);
         handle(sessions, own, tx, &tid, &format!("{} {} {content}", text::SCHEDULE_FROM, params::get("relay_mark")), Src::Other);
     }
@@ -1786,7 +1832,7 @@ fn stuck_check(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     let min = params::num("stuck_min");
     if min == 0 { return; }
     let (now, limit) = (store::now(), min * 60);
-    let global = alias(&params::get("global_topic"));
+    let global = params::get("global_topic");
     let mut warn: Vec<(String, String, String)> = vec![];
     {
         let ss = sessions.lock().unwrap();
@@ -2453,14 +2499,13 @@ mod tests {
     }
     #[test]
     fn schedule_args() {
-        let names = vec!["exterior 开发".to_string(), "exterior".to_string(), "Polaris".to_string()];
-        let alias = |n: &str| if n == "全局" { "Polaris".to_string() } else { n.to_string() };
-        assert_eq!(schedule_parse("7:30 exterior 开发 看一眼 | 进度", &names, &alias), Some(("07:30".into(), "exterior 开发".into(), "看一眼 | 进度".into())));
-        assert_eq!(schedule_parse("22:00 新话题 做点事", &names, &alias), Some(("22:00".into(), "新话题".into(), "做点事".into())));
-        assert_eq!(schedule_parse("08:00 全局 早报", &names, &alias).map(|x| x.1), Some("Polaris".into()));
-        assert_eq!(schedule_parse("25:00 Polaris x", &names, &alias), None);
-        assert_eq!(schedule_parse("08:00 Polaris", &names, &alias), None);
-        assert!(crate::text::schedule_list(&["07:30|dream|整理".into()]).contains("1. 07:30 | dream | 整理"));
+        let names = vec!["exterior 开发".to_string(), "exterior".to_string(), "主协调".to_string()];
+        assert_eq!(schedule_parse("7:30 exterior 开发 看一眼 | 进度", &names), Some(("07:30".into(), "exterior 开发".into(), "看一眼 | 进度".into())));
+        assert_eq!(schedule_parse("22:00 新话题 做点事", &names), Some(("22:00".into(), "新话题".into(), "做点事".into())));
+        assert_eq!(schedule_parse("08:00 主协调 早报", &names).map(|x| x.1), Some("主协调".into()));
+        assert_eq!(schedule_parse("25:00 主协调 x", &names), None);
+        assert_eq!(schedule_parse("08:00 主协调", &names), None);
+        assert!(crate::text::schedule_list(&["07:30|整理|整理".into()]).contains("1. 07:30 | 整理 | 整理"));
     }
     #[test]
     fn watch_all() {
@@ -2477,25 +2522,27 @@ mod tests {
         assert!(crate::text::watching(&["all:wechat".into(), "-2@chatroom".into()]).contains("不盯 1 个：2@chatroom"));
     }
     #[test]
-    fn aliases() {
-        let a = "全局=Polaris；全局二号=Comes; x = y";
-        assert_eq!(alias_in(a, "全局"), "Polaris");
-        assert_eq!(alias_in(a, "全局二号"), "Comes");
-        assert_eq!(alias_in(a, " x "), "y");
-        assert_eq!(alias_in(a, "Polaris"), "Polaris");
-        assert_eq!(alias_in("", "全局"), "全局");
+    fn renames() {
+        // a rename changes the settings that name the topic, whole names only
+        assert_eq!(rename_in_roles("旧主=global；复核 = comes; 旧主二=x", "旧主", "新主"), "新主=global；复核 = comes；旧主二=x");
+        assert_eq!(rename_in_schedules("07:30|旧主|报 旧主 || 08:00|旧主二|a|b", "旧主", "新主"), "07:30|新主|报 旧主 || 08:00|旧主二|a|b");
+        // an unknown name: the close ones, nothing guessed
+        let names: Vec<String> = ["主协调 A", "主协调 B", "书记", "exterior 开发"].iter().map(|x| x.to_string()).collect();
+        assert_eq!(near_names("主协调", &names), vec!["主协调 A", "主协调 B"]);
+        assert_eq!(near_names("exterior", &names), vec!["exterior 开发"]);
+        assert!(near_names("完全无关", &names).is_empty());
     }
     #[test]
     fn schedule_times() {
-        let l = schedules(" 07:30|dream|整理 inbox || bad || 25:00|x|y || 8:05|全局|a|b ");
-        assert_eq!(l, vec![(450, "dream".into(), "整理 inbox".into()), (485, "全局".into(), "a|b".into())]);
+        let l = schedules(" 07:30|整理|整理 inbox || bad || 25:00|x|y || 8:05|主协调|a|b ");
+        assert_eq!(l, vec![(450, "整理".into(), "整理 inbox".into()), (485, "主协调".into(), "a|b".into())]);
         let none = json!({});
         assert!(due(&l, 449, 10, &none).is_empty());
         assert_eq!(due(&l, 450, 10, &none).len(), 1);
         assert_eq!(due(&l, 450 + SCHEDULE_LATE, 10, &none).len(), 2);
-        assert!(due(&l, 450 + SCHEDULE_LATE + 1, 10, &none).iter().all(|d| d.1 == "全局"));
+        assert!(due(&l, 450 + SCHEDULE_LATE + 1, 10, &none).iter().all(|d| d.1 == "主协调"));
         // once a day
-        let fired = json!({"450|dream|整理 inbox": 10});
+        let fired = json!({"450|整理|整理 inbox": 10});
         assert!(due(&l, 460, 10, &fired).is_empty());
         assert_eq!(due(&l, 460, 11, &fired).len(), 1);
     }
@@ -2728,7 +2775,7 @@ mod lane_tests {
     #[test]
     fn finished_topic_goes_first() {
         let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = test_dir();
+        let _dir = test_dir();
         let got: Got = Arc::default();
         let port = fake_brief(&got);
         store::set_config(&json!({"brief": {"url": format!("http://127.0.0.1:{port}"), "key": crate::crypt::seal("k")}, "params": {"tg_gap_ms": "300"}}));

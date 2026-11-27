@@ -402,7 +402,7 @@ mod tests {
         assert!(!by_topic.contains("旧"));
         assert!(s.contains("24 小时 4 条、$8.00"), "{s}");
         assert!(summary(&[], &json!({}), now, 3600).contains("最近 1 小时 没有用量记录"));
-        let mut k = line(now - 5, "Scriba", "claude", None, 3000); k["model"] = json!("kimi/kimi-for-coding"); k["req"] = json!(4);
+        let mut k = line(now - 5, "书记", "claude", None, 3000); k["model"] = json!("kimi/kimi-for-coding"); k["req"] = json!(4);
         let s = summary(&[k.clone(), k], &json!({}), now, 3600);
         assert!(s.contains("| kimi/kimi-for-coding | 2 | 8 | 6k |"), "{s}");
     }

@@ -27,13 +27,12 @@ pub fn read(dev: &Value, which: &str) -> Result<String, String> { read_path(dev,
 /// The role file of a role named in topic_roles: knowledge/exterior-<role>.md.
 pub fn role_file(dev: &Value, role: &str) -> String { format!("{}/exterior-{}.md", infra(dev), role.trim()) }
 
-/// The topic's role from the topic_roles setting ("Polaris=global；Comes=comes"): by its name, or by an old name of it
-/// (topic_aliases).
-pub fn role_of(name: &str) -> Option<String> { role_in(&params::get("topic_roles"), name, &|n| crate::daemon::alias(n)) }
+/// The topic's role from the topic_roles setting ("主协调=global；复核=comes"), by its name.
+pub fn role_of(name: &str) -> Option<String> { role_in(&params::get("topic_roles"), name) }
 
-fn role_in(spec: &str, name: &str, alias: &dyn Fn(&str) -> String) -> Option<String> {
+fn role_in(spec: &str, name: &str) -> Option<String> {
     spec.split(['；', ';', '\n']).filter_map(|p| p.split_once('='))
-        .find(|(t, _)| t.trim() == name.trim() || alias(t.trim()) == name.trim())
+        .find(|(t, _)| t.trim() == name.trim())
         .map(|(_, r)| r.trim().to_string()).filter(|r| !r.is_empty())
 }
 
@@ -239,19 +238,17 @@ pub fn install(dev: &Value) -> Result<(), String> {
 mod tests {
     #[test]
     fn role_placeholders() {
-        let roles = vec![("Polaris Aa".to_string(), "global".to_string()), ("Polaris Ab".to_string(), "ab".to_string())];
-        assert_eq!(super::fill_roles("交给「{topic:ab}」，复核「{topic:comes}」", &roles), "交给「Polaris Ab」，复核「comes」");
+        let roles = vec![("主协调".to_string(), "global".to_string()), ("收件".to_string(), "ab".to_string())];
+        assert_eq!(super::fill_roles("交给「{topic:ab}」，复核「{topic:comes}」", &roles), "交给「收件」，复核「comes」");
         assert_eq!(super::fill_roles("{name} {topic:ab", &roles), "{name} {topic:ab");
     }
 
     #[test]
     fn topic_roles() {
-        let alias = |n: &str| if n == "全局" { "Polaris".to_string() } else { n.to_string() };
-        let spec = "Polaris=global；Comes = comes; 全局二号=x;dream=dream";
-        assert_eq!(super::role_in(spec, "Polaris", &alias).as_deref(), Some("global"));
-        assert_eq!(super::role_in(spec, "Comes", &alias).as_deref(), Some("comes"));
-        assert_eq!(super::role_in("全局=global", "Polaris", &alias).as_deref(), Some("global"), "an old name in the table still finds the topic");
-        assert_eq!(super::role_in(spec, "随便", &alias), None);
+        let spec = "主协调=global；复核 = comes; 书记=x;整理=dream";
+        assert_eq!(super::role_in(spec, "主协调").as_deref(), Some("global"));
+        assert_eq!(super::role_in(spec, "复核").as_deref(), Some("comes"));
+        assert_eq!(super::role_in(spec, "随便"), None);
     }
 
     use super::url_for;
@@ -308,7 +305,7 @@ mod tests {
             let run = |args: &[&str]| std::process::Command::new("sh").arg(&f).args(args).env("EXTERIOR_TOPIC", "tgbot:1").env("PATH", &path).env("ARGS_LOG", &log)
                 .output().unwrap().status.code();
             assert_eq!(run(&["watch", "wx@chatroom"]), Some(0));
-            assert_eq!(run(&["send", "全局", "a", "b"]), Some(0));
+            assert_eq!(run(&["send", "主协调", "a", "b"]), Some(0));
             assert_eq!(run(&["unwatch"]), Some(2));
             assert_eq!(run(&["bogus"]), Some(2));
             assert_eq!(run(&["send", "exterior 开发", "中文 & 符号 = %20 + \"引号\"\n第二行", "'单引号'"]), Some(0));
@@ -322,7 +319,7 @@ mod tests {
             assert_eq!(run(&["topic", "open"]), Some(2));
             assert_eq!(run(&["watch", "--flush"]), Some(0));
             assert_eq!(run(&["topic", "open", "--help"]), Some(0), "help, nothing sent");
-            assert_eq!(run(&["send", "Polaris", "用", "--help", "看用法"]), Some(0), "send still sends what says --help");
+            assert_eq!(run(&["send", "收件", "用", "--help", "看用法"]), Some(0), "send still sends what says --help");
             assert_eq!(run(&["schedule", "add", "07:30", "exterior 开发", "看看"]), Some(0));
             assert_eq!(run(&["schedule"]), Some(2));
             // each invocation has its own request id (curl's retries of it carry the same one)
@@ -332,9 +329,9 @@ mod tests {
             assert_eq!(rids.iter().collect::<std::collections::HashSet<_>>().len(), rids.len(), "{rids:?}");
             let g: Vec<_> = g.into_iter().map(|mut f| { f.remove("rid"); f }).collect();
             let want = |cmd: &str, to: &str, text: &str| [("cmd", cmd), ("from", "tgbot:1"), ("to", to), ("text", text)].map(|(k, v)| (k.to_string(), v.to_string())).into_iter().collect::<std::collections::HashMap<_, _>>();
-            assert_eq!(g, vec![want("watch", "wx@chatroom", ""), want("send", "全局", "a b"),
+            assert_eq!(g, vec![want("watch", "wx@chatroom", ""), want("send", "主协调", "a b"),
                                want("send", "exterior 开发", "中文 & 符号 = %20 + \"引号\"\n第二行 '单引号'"), want("watch", "", ""), want("usage", "7d", ""),
-                               want("watch", "--all wechat", ""), want("topic", "open", "新任务"), want("draft", "list", ""), want("draft", "123@chatroom", "你好 明天见"), want("watch", "--flush", ""), want("send", "Polaris", "用 --help 看用法"), want("schedule", "add", "07:30 exterior 开发 看看")], "windows {windows}");
+                               want("watch", "--all wechat", ""), want("topic", "open", "新任务"), want("draft", "list", ""), want("draft", "123@chatroom", "你好 明天见"), want("watch", "--flush", ""), want("send", "收件", "用 --help 看用法"), want("schedule", "add", "07:30 exterior 开发 看看")], "windows {windows}");
             // on Windows nothing but ASCII may reach curl's command line
             let args = std::fs::read_to_string(&log).unwrap();
             assert_eq!(args.is_ascii(), windows, "{args}");

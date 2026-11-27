@@ -127,7 +127,7 @@ Windows 本机设备另装有 `exterior.ps1` 和 `exterior.cmd`，`exterior send
 
 在设备的根目录下准备 knowledge 目录，把本仓库 `templates/` 中的说明文件复制进去（`exterior-session.md`：每个话题启动时交给 agent 的说明；`exterior-test.md`：设备页「测试」按钮的问题；`exterior-<角色>.md`：担任某个角色的话题额外的说明，见下）。按需修改，花括号中的占位符由 exterior 填入。
 
-角色：设置 `topic_roles` 写成「话题名=角色；…」，例如「主协调=global；收件=ab；复核=comes；书记=scriba；整理=dream」，该话题启动时在启动说明之后追加 `knowledge/exterior-<角色>.md`。`templates/` 里有这五个角色的通用模板：global（主协调，话题名同设置 `global_topic`）、ab（接收各话题回报、处理常规事务）、comes（只读复核）、scriba（记录群聊日记和卡片）、dream（每天整理 knowledge）。模板里用 `{global_topic}` 指主协调话题，用 `{topic:<角色>}` 指 topic_roles 中担任该角色的话题（如 `{topic:ab}`），所以改话题名只需改设置。有角色的话题和主协调话题都会自动置顶。
+角色：设置 `topic_roles` 写成「话题名=角色；…」，例如「主协调=global；收件=ab；复核=comes；书记=scriba；整理=dream」，该话题启动时在启动说明之后追加 `knowledge/exterior-<角色>.md`。`templates/` 里有这五个角色的通用模板：global（主协调，话题名同设置 `global_topic`）、ab（接收各话题回报、处理常规事务）、comes（只读复核）、scriba（记录群聊日记和卡片）、dream（每天整理 knowledge）。模板里用 `{global_topic}` 指主协调话题，用 `{topic:<角色>}` 指 topic_roles 中担任该角色的话题（如 `{topic:ab}`），在 Telegram 里给话题改名时，exterior 自动把 global_topic、topic_roles 和定时消息里的话题名改成新名，没有别名，旧名不再可用。有角色的话题和主协调话题都会自动置顶。
 
 exterior 只读取设备上 knowledge 里的文件，程序和 `templates/` 都不参与运行：knowledge 里的版本就是生效的版本。仓库模板保持通用；只适用于自己的内容（具体规矩、项目、时区、所用的模型等）直接写进 knowledge 里的同名文件。更新模板时，对照 knowledge 版手动合并。knowledge 需要是一个 git 仓库，exterior 每个回合结束后提交并推送其中的修改。
 
