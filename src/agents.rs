@@ -56,6 +56,80 @@ pub fn builtin_desc(kind: Kind, name: &str) -> String {
     text::builtin_desc(name)
 }
 
+// ---- relay models for a claude account, for one session ----
+
+/// A relay model picked with /model in a claude topic, waiting for the process that will use it. Taken when that
+/// process starts, so a later start (a restart of the process or of exterior) is back to the agent's default.
+static TEMP_MODEL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// The topics whose claude runs on the relay now.
+static RELAY_LIVE: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+/// Each device's relay, as its ~/.claude/settings.json gives it: (address, key, the relay's models), read now and then.
+static RELAYS: Mutex<Option<HashMap<String, (String, String, Vec<Value>, u64)>>> = Mutex::new(None);
+
+pub fn set_temp_model(tid: &str, model: &str) { TEMP_MODEL.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), model.to_string()); }
+fn take_temp_model(tid: &str) -> Option<String> { TEMP_MODEL.lock().unwrap().as_mut()?.remove(tid) }
+fn relay_live(tid: &str, on: bool) {
+    let mut g = RELAY_LIVE.lock().unwrap();
+    let set = g.get_or_insert_with(Default::default);
+    if on { set.insert(tid.to_string()); } else { set.remove(tid); }
+}
+pub fn on_relay(tid: &str) -> bool { RELAY_LIVE.lock().unwrap().as_ref().is_some_and(|s| s.contains(tid)) }
+
+/// Read the device's relay (its claude settings' ANTHROPIC_BASE_URL and key) and the relay's model list; kept for
+/// later. Run off the main loop: it goes to the device and to the relay.
+pub fn refresh_relay(dev: &Value) {
+    let script = r#"S=$HOME/.claude/settings.json; U=$(jq -r '.env.ANTHROPIC_BASE_URL // empty' "$S" 2>/dev/null); K=$(jq -r '.env.ANTHROPIC_AUTH_TOKEN // .env.ANTHROPIC_API_KEY // empty' "$S" 2>/dev/null); [ -n "$U" ] || exit 0; printf '%s
+%s
+' "$U" "$K"; curl -s -m 20 "${U%/}/v1/models" -H "Authorization: Bearer $K" -H "x-api-key: $K" -H 'anthropic-version: 2023-06-01'"#;
+    let Ok(out) = crate::host::run(dev, script, 40) else { return };
+    let mut l = out.splitn(3, '\n');
+    let (Some(url), Some(key)) = (l.next().map(str::trim).filter(|u| !u.is_empty()), l.next().map(str::trim)) else { return };
+    let list: Value = serde_json::from_str(l.next().unwrap_or("").trim()).unwrap_or(Value::Null);
+    let models = list["data"].as_array().cloned().unwrap_or_default();
+    let name = dev["name"].as_str().unwrap_or("").to_string();
+    RELAYS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name, (url.to_string(), key.to_string(), models, crate::store::now()));
+}
+/// When the device's relay was last read (0: never).
+pub fn relay_read_at(dev: &Value) -> u64 { RELAYS.lock().unwrap().as_ref().and_then(|r| r.get(dev["name"].as_str().unwrap_or(""))).map_or(0, |r| r.3) }
+
+/// A model the device's relay serves rather than Anthropic: "provider/model", or a name in the relay's list (not a
+/// group of models such as auto, and not a claude-* name).
+pub fn is_relay_model(dev: &Value, model: &str) -> bool {
+    let g = RELAYS.lock().unwrap();
+    let Some((_, _, models, _)) = g.as_ref().and_then(|r| r.get(dev["name"].as_str().unwrap_or(""))) else { return false };
+    relay_model_in(models, model)
+}
+pub(crate) fn relay_model_in(models: &[Value], model: &str) -> bool {
+    let m = model.trim();
+    if m.is_empty() || m == "default" || m.starts_with("claude-") { return false; }
+    let entry = models.iter().find(|x| x["id"] == m);
+    if entry.is_some_and(|e| e["models"].is_array()) { return false; }
+    m.contains('/') || entry.is_some()
+}
+/// The relay model's context window as the relay's list gives it (context_length, context_window, limit.context).
+fn relay_window(models: &[Value], model: &str) -> Option<i64> {
+    let e = models.iter().find(|x| x["id"] == model)?;
+    e["context_length"].as_i64().or(e["context_window"].as_i64()).or(e["limit"]["context"].as_i64())
+}
+/// A small window (or none known): this many tokens, and only the basic tools, so claude's own prompt leaves room.
+const SMALL_WINDOW: i64 = 131072;
+/// The environment and arguments for claude on a relay model: the relay's address and key; the window to compact
+/// by (given as flag settings, which come before the user's own settings); for a small window, only Bash, Read,
+/// Write and Edit. None: the device has no relay.
+fn relay_launch(dev: &Value, model: &str) -> Option<(Vec<(String, String)>, Vec<String>)> {
+    let g = RELAYS.lock().unwrap();
+    let (url, key, models, _) = g.as_ref()?.get(dev["name"].as_str().unwrap_or(""))?.clone();
+    Some(relay_args(&url, &key, &models, model))
+}
+pub(crate) fn relay_args(url: &str, key: &str, models: &[Value], model: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let env = vec![("ANTHROPIC_BASE_URL".to_string(), url.to_string()), ("ANTHROPIC_AUTH_TOKEN".to_string(), key.to_string())];
+    let window = relay_window(models, model).filter(|w| *w > 0).unwrap_or(SMALL_WINDOW);
+    let w = window.to_string();
+    let mut args = vec!["--settings".to_string(), json!({"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": w, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": w}}).to_string()];
+    if window <= SMALL_WINDOW { args.extend(["--tools".to_string(), "Bash,Read,Write,Edit".to_string()]); }
+    (env, args)
+}
+
 /// What an agent's command line sets that is also a topic's own choice: `--model X` (the model) and codex's
 /// `-c service_tier=X` (fast mode). Switching between two agents that run the same program keeps the session and
 /// carries these over to the topic (see same_program).
@@ -148,6 +222,8 @@ pub struct Agent {
     thread: Arc<Mutex<Option<String>>>,
     turn: Arc<Mutex<Option<String>>>,
     model: Arc<Mutex<Option<String>>>,
+    /// claude on a relay model for this process only (see temp_model): the relay's address and key
+    extra_env: Vec<(String, String)>,
 }
 
 fn env(spec: &Spec) -> Vec<(String, String)> {
@@ -235,7 +311,7 @@ impl Agent {
         let mut a = Agent { kind: spec.kind, stdin: Arc::new(Mutex::new(None)), child: Arc::new(Mutex::new(None)), spec, tx,
                             busy: Arc::new(Mutex::new(false)), interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)), queue: Arc::new(Mutex::new(vec![])), pending: Arc::new(Mutex::new(HashMap::new())),
                             next: Arc::new(std::sync::atomic::AtomicU64::new(0)), info: Arc::new(Mutex::new(Value::Null)), thread: Arc::new(Mutex::new(None)),
-                            turn: Arc::new(Mutex::new(None)), model: Arc::new(Mutex::new(None)) };
+                            turn: Arc::new(Mutex::new(None)), model: Arc::new(Mutex::new(None)), extra_env: vec![] };
         match a.kind {
             Kind::Claude => a.start_claude()?,
             Kind::Pi => a.start_pi()?,
@@ -246,7 +322,9 @@ impl Agent {
     }
 
     fn spawn(&mut self, args: Vec<String>) -> Result<(std::process::ChildStdout, Arc<Mutex<String>>), String> {
-        let mut c = crate::host::agent(&self.spec.dev, &self.spec.dir, &refs(&env(&self.spec)), &self.spec.command, &args);
+        let mut e = env(&self.spec);
+        e.extend(self.extra_env.clone());
+        let mut c = crate::host::agent(&self.spec.dev, &self.spec.dir, &refs(&e), &self.spec.command, &args);
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
         *self.stdin.lock().unwrap() = child.stdin.take();
         let out = child.stdout.take().unwrap();
@@ -270,7 +348,15 @@ impl Agent {
         // the model picked with /model in this topic (claude forgets it when its process ends). None picked: on a
         // resume say "default" all the same, or claude goes on with the model the conversation last used
         // ("default" is the one the settings give, project settings included)
-        let picked = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
+        let mut picked = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
+        // a relay model picked for this session only: this process goes through the relay (its address and key as the
+        // device's own claude settings have them), with the model's context window; nothing of it is kept
+        if let Some(m) = take_temp_model(&self.spec.tid) {
+            match relay_launch(&self.spec.dev, &m) {
+                Some((env, extra)) => { self.extra_env = env; args.extend(extra); picked = Some(m); relay_live(&self.spec.tid, true); }
+                None => relay_live(&self.spec.tid, false),
+            }
+        } else { relay_live(&self.spec.tid, false); }
         if let Some(m) = picked.or_else(|| self.spec.resume.as_ref().map(|_| "default".to_string())) { args.push("--model".into()); args.push(m); }
         // claude leaves its thinking out unless asked; the summaries Anthropic's API gives are shown as steps
         args.extend(params::args("claude_fixed_args"));

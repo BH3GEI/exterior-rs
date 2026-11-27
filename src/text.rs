@@ -369,6 +369,7 @@ pub const SEND_STILL_RUNNING: &str = "这条请求还在处理中（exterior 已
 pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> <agent> | exterior topic model <话题名> <模型>";
 pub fn topic_busy(t: &str) -> String { format!("「{t}」正在执行回合，没有切换；等它这一轮结束后再试。") }
 pub fn topic_agent_set(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}，上下文正在转交。") }
+pub fn topic_agent_same(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}（同一程序，保留原会话）。") }
 pub fn topic_model_set(t: &str, m: &str) -> String { format!("已在「{t}」执行 /model {m}，结果见该话题。") }
 pub fn topic_opened(name: &str, chat: &str, link: &str) -> String { format!("已开话题「{name}」：{chat} {link}（exterior 会接管并启动 agent；用 exterior send {name} <任务> 交代任务）") }
 pub fn topic_closed(name: &str, chat: &str) -> String { format!("已关闭话题「{name}」（{chat}）") }
@@ -401,6 +402,8 @@ pub fn no_such_agent(want: &str, list: &str) -> String { format!("不存在名�
 pub fn already_agent(cur: &str) -> String { format!("当前已在使用 {cur}。") }
 pub fn switched_agent(want: &str) -> String { format!("已切换到 {want}。") }
 pub fn switched_same(want: &str, carried: &str) -> String { format!("已切换到 {want}，同一程序，保留原会话{carried}。") }
+pub fn relay_model_set(m: &str) -> String { format!("已临时切到 relay 模型 {m}：只对本次会话有效，claude 从下一条消息起经 relay 运行（续接原会话）；进程或 exterior 重启后回到 agent 默认。") }
+pub fn relay_model_busy(m: &str) -> String { format!("正在执行回合，没有切到 {m}；等这一轮结束后再切。") }
 pub fn fast_set(on: bool) -> String { if on { "本话题 Fast 模式已开（service tier fast），从下一轮起生效。".into() } else { "本话题 Fast 模式已关（default）。".into() } }
 pub fn fast_usage(a: &str) -> String { format!("不认识「{a}」：/fast on 或 /fast off（不带参数是切换）") }
 pub fn transferring(want: &str) -> String { format!("正在将上下文转交给 {want}。") }

@@ -688,8 +688,12 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
             let dev = store::note(&chat)["device"].as_str().and_then(store::device);
             if dev.as_ref().and_then(|d| store::agent(d, want)).is_none() { return Err(text::no_such_agent(want, &agent_names(store::note(&chat)["device"].as_str().unwrap_or("")).join("、"))); }
             if store::note(&chat)["agent"].as_str() == Some(want) { return Ok(text::already_agent(want)); }
+            let same = dev.as_ref().is_some_and(|d| {
+                let cmd = |n: &str| store::agent(d, n).and_then(|a| Some((a["kind"].clone(), a["command"].as_str()?.to_string())));
+                match (store::note(&chat)["agent"].as_str().and_then(cmd), cmd(want)) { (Some((k1, c1)), Some((k2, c2))) => k1 == k2 && agents::same_program(&c1, &c2), _ => false }
+            });
             handle(&sessions, &own, &tx, &chat, &format!("/{OWN}agent {want}"), Src::User);
-            Ok(text::topic_agent_set(&to, want))
+            Ok(if same { text::topic_agent_same(&to, want) } else { text::topic_agent_set(&to, want) })
         }
         // `exterior topic model <话题> <模型>`: as the user's /model in that topic (claude keeps it in the note, so a
         // restart uses it again); only between turns, like `topic agent`
@@ -1468,6 +1472,10 @@ fn run(sessions: Sessions) {
             refresh(&sessions);
             refreshed = Instant::now();
             { let s = sessions.clone(); std::thread::spawn(move || ensure_pins(&s)); }
+            // each device's relay (address, key, models), for a relay model picked in a claude topic
+            for d in store::config()["devices"].as_array().cloned().unwrap_or_default() {
+                if store::now().saturating_sub(agents::relay_read_at(&d)) > 600 { std::thread::spawn(move || agents::refresh_relay(&d)); }
+            }
             retry_waiting(&sessions, &own, &tx);
             scheduled(&sessions, &own, &tx);
             idle_compact(&sessions, &own, &tx);
@@ -2301,10 +2309,30 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
             // a button whose value was too long to fit says "/model 3": the value is looked up
             let arg = chosen(chat, orig, &arg).unwrap_or(arg.clone());
             // claude's /model only lasts for its process: kept, so a restart (which resumes) uses it again
-            if cur_kind == Some(Kind::Claude) && orig == "model" && !arg.is_empty() {
-                store::note_set(chat, "model", if arg == "default" { Value::Null } else { json!(arg) });
+            let relay = cur_kind == Some(Kind::Claude) && orig == "model" && dev.as_ref().is_some_and(|d| agents::is_relay_model(d, &arg));
+            if relay {
+                // a relay model: for this session only (nothing kept). claude goes through the relay from its next
+                // start, which is now if no turn runs (the session is resumed)
+                if s.pending { reply = Some(text::relay_model_busy(&arg)); }
+                else {
+                    agents::set_temp_model(chat, &arg);
+                    if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); }
+                    s.agent = None; s.gen += 1;
+                    store::log(&format!("{}: relay model {arg} for this session", s.name));
+                    reply = Some(text::relay_model_set(&arg));
+                }
+            } else {
+                if cur_kind == Some(Kind::Claude) && orig == "model" && !arg.is_empty() {
+                    store::note_set(chat, "model", if arg == "default" { Value::Null } else { json!(arg) });
+                    // back from a relay model: claude starts again on the account, with this model
+                    if agents::on_relay(chat) && !s.pending {
+                        if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); }
+                        s.agent = None; s.gen += 1;
+                        store::log(&format!("{}: back from the relay to {arg}", s.name));
+                    }
+                }
+                say = Some(format!("/{orig}{}{arg}", if arg.is_empty() { "" } else { " " }));
             }
-            say = Some(format!("/{orig}{}{arg}", if arg.is_empty() { "" } else { " " }));
         } else {
             say = Some(msg.to_string());
             plain = true;
@@ -2667,6 +2695,21 @@ mod tests {
         assert_eq!(near_names("主协调", &names), vec!["主协调 A", "主协调 B"]);
         assert_eq!(near_names("exterior", &names), vec!["exterior 开发"]);
         assert!(near_names("完全无关", &names).is_empty());
+    }
+    #[test]
+    fn relay_models() {
+        let models = vec![json!({"id": "auto", "models": ["kimi/k3.1-pro"]}), json!({"id": "inkling/inkling-2-mini"}),
+                          json!({"id": "kimi/kimi-for-coding", "context_length": 1048576}), json!({"id": "plain"})];
+        assert!(agents::relay_model_in(&models, "inkling/inkling-2-mini") && agents::relay_model_in(&models, "deepseek/x") && agents::relay_model_in(&models, "plain"));
+        assert!(!agents::relay_model_in(&models, "auto") && !agents::relay_model_in(&models, "opus") && !agents::relay_model_in(&models, "claude-opus-5-5")
+                && !agents::relay_model_in(&models, "default") && !agents::relay_model_in(&models, ""));
+        // no window known: the small one, and only the basic tools
+        let (env, args) = agents::relay_args("https://r", "k", &models, "inkling/inkling-2-mini");
+        assert_eq!(env[0], ("ANTHROPIC_BASE_URL".to_string(), "https://r".to_string()));
+        assert!(args[1].contains("\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\":\"131072\"") && args.ends_with(&["--tools".to_string(), "Bash,Read,Write,Edit".to_string()]));
+        // a big window: that window, all the tools
+        let (_, args) = agents::relay_args("https://r", "k", &models, "kimi/kimi-for-coding");
+        assert!(args[1].contains("1048576") && !args.contains(&"--tools".to_string()));
     }
     #[test]
     fn same_program_switch() {
