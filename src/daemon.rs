@@ -1274,9 +1274,9 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                         set_status(&tid, st::ERROR);
                         store::note_set(&tid, "last_error", json!(why));
                         // the device may have rebooted or dropped off the network: keep the message and carry on
-                        // once it answers again (see retry_waiting); only once per turn, like after a restart
+                        // once it answers again (see retry_waiting); a few times per turn (may_wait_again)
                         let n = store::note(&tid);
-                        let says = match n["turn_msg"].as_str().filter(|_| n["turn_resent"] != json!(true)) {
+                        let says = match n["turn_msg"].as_str().filter(|_| may_wait_again(&n["turn_resent"])) {
                             Some(m) => {
                                 // sent again as one (turn_msg holds them all): the list starts over then
                                 store::note_set(&tid, "turn_msgs", Value::Null);
@@ -1475,7 +1475,8 @@ fn run(sessions: Sessions) {
                 store::append("messages.jsonl", &json!({"time": store::now(), "from": who.trim(), "to": to_name, "text": body.chars().take(500).collect::<String>()}));
             }
             store::note_set(&chat, "turn_resent", Value::Null);
-            store::note_set(&chat, "wait_msg", Value::Null);
+            // (wait_msg, a cut-off turn waiting for its device, is cleared when the next turn starts: if this
+            // message cannot start either, both wait)
             // someone talked: an idle compaction may happen again after this turn
             store::note_set(&chat, "idle_compact_wait", Value::Null);
             // each topic takes its messages in its own thread, in order: fetching an attachment, or a device that
@@ -1819,8 +1820,53 @@ fn idle_compact(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     }
 }
 
-/// Topics whose turn was cut off when the agent's process went away (device rebooted, network dropped): once the
-/// device answers again, send the message again. One check at a time, in the background.
+/// How often a cut-off turn is sent again for its device: it may drop off twice in a row (11-27: a reboot, then the
+/// LazyCat client updating itself), while a message that itself ends the agent must not loop. A restart marks the
+/// turn it sends again `true`: once, as a turn that itself restarts exterior must not loop either.
+const DEVICE_RESENDS: u64 = 3;
+fn resends(v: &Value) -> u64 { if *v == json!(true) { DEVICE_RESENDS } else { v.as_u64().unwrap_or(0) } }
+fn may_wait_again(v: &Value) -> bool { resends(v) < DEVICE_RESENDS }
+
+/// What waits for the device once `line` joins what already waited there: each once, in order. A message that was
+/// itself being sent again loses its resend note, which goes in front of the whole when it is sent.
+fn waiting_with(prev: Option<&str>, line: &str) -> String {
+    let note = text::resent("");
+    let line = line.strip_prefix(note.as_str()).unwrap_or(line).trim();
+    match prev.map(|p| p.strip_prefix(note.as_str()).unwrap_or(p).trim()).filter(|p| !p.is_empty()) {
+        Some(p) if p.contains(line) => p.to_string(),
+        Some(p) => format!("{p}\n\n{line}"),
+        None => line.to_string(),
+    }
+}
+
+/// A message whose agent could not start because its device does not answer (rebooting, off the network, its ssh
+/// entry down; 11-27 the Mac's 8822 for 8 minutes, and a relay, a schedule and the user's question were lost) is
+/// kept with what already waited there, and goes once the device is back (retry_waiting). The device is asked in
+/// the background: that may take as long as ssh's timeout, and the caller holds the sessions.
+fn keep_if_away(sessions: &Sessions, own: &Own, chat: &str, dev: &str, line: &str, user: bool) {
+    // a command is the user's to give again
+    if line.starts_with('/') { return; }
+    static KEEP: Mutex<()> = Mutex::new(());
+    let (sessions, own, chat, dev, line) = (sessions.clone(), own.clone(), chat.to_string(), dev.to_string(), line.to_string());
+    std::thread::spawn(move || {
+        let Some(d) = store::device(&dev) else { return };
+        if crate::host::alive(&d) { return; }
+        let name = {
+            let _k = KEEP.lock().unwrap();
+            let n = store::note(&chat);
+            if !n["wait_msg"].is_string() { store::note_set(&chat, "wait_since", json!(store::now())); }
+            store::note_set(&chat, "wait_msg", json!(waiting_with(n["wait_msg"].as_str(), &line)));
+            if user { store::note_set(&chat, "turn_user", json!(true)); }
+            n["name"].as_str().unwrap_or(&chat).to_string()
+        };
+        store::log(&format!("{name}: device {dev} does not answer, message kept until it is back"));
+        send(&own, &sessions, &chat, &text::sys(text::KEPT_FOR_DEVICE));
+    });
+}
+
+/// Topics whose turn was cut off when the agent's process went away (device rebooted, network dropped), or whose
+/// message could not start for it (keep_if_away): once the device answers again, send the message again. One check
+/// at a time, in the background.
 fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let waiting: Vec<Value> = store::notes().into_iter().filter(|n| n["wait_msg"].is_string() && n["deleted"] != true).collect();
@@ -1841,7 +1887,8 @@ fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
             let dev = n["device"].as_str().unwrap_or("").to_string();
             let ok = *up.entry(dev.clone()).or_insert_with(|| store::device(&dev).map(|d| crate::host::alive(&d)).unwrap_or(false));
             if !ok { continue; }
-            // the user may have moved on in the meantime: then his newer message stands, nothing to repeat
+            // changed in the meantime: a turn started (the user moved on: his newer message stands, nothing to
+            // repeat), or another message joined it (keep_if_away): that one goes next round
             if store::note(&tid)["wait_msg"].as_str() != Some(msg.as_str()) { continue; }
             // what the topic still has to send (the notice that it is waiting, among others) goes first: next round
             if owes(&tid) { continue; }
@@ -1850,7 +1897,8 @@ fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
             send(&own, &sessions, &tid, &text::sys(text::DEVICE_BACK));
             let line = if msg.starts_with('/') { msg } else { text::resent(&msg) };
             handle(&sessions, &own, &tx, &tid, &line, Src::Queued(store::note(&tid)["turn_user"] == true));
-            store::note_set(&tid, "turn_resent", json!(true));
+            // counted (may_wait_again): the device may drop off again before this turn ends
+            store::note_set(&tid, "turn_resent", json!(resends(&n["turn_resent"]) + 1));
         }
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });
@@ -2110,6 +2158,7 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                 if let Err(e) = start_agent(s, tx) {
                     reply = Some(text::start_failed(store::note(chat)["agent"].as_str().unwrap_or(""), &e));
                     set_status(chat, st::ERROR); store::note_set(chat, "last_error", json!(e)); transfer = None;
+                    keep_if_away(sessions, own, chat, &s.dev, &line, src.user());
                 }
             }
             if let Some(a) = s.agent.as_mut() {
@@ -2117,6 +2166,9 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                 if !s.pending {
                     s.user = src.user();
                     store::note_set(chat, "turn_user", json!(s.user));
+                    // a turn that starts carries on the session, the cut-off turn in it: what waited for the device
+                    // need not be repeated (cleared only now: a message whose start fails keeps it, keep_if_away)
+                    store::note_set(chat, "wait_msg", Value::Null);
                     // accounts tried for lack of quota count only within one rotation
                     if store::note(chat)["rotating"] == true { store::note_set(chat, "rotating", Value::Null); } else { store::note_set(chat, "fb_tried", Value::Null); }
                 }
@@ -2242,6 +2294,21 @@ fn control(c: &agents::Ctl, chat: &str, kind: Kind, name: &str, arg: &str) -> An
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kept_for_the_device() {
+        // what waits: each message once, in order, without the resend note in between
+        assert_eq!(waiting_with(None, "a"), "a");
+        assert_eq!(waiting_with(Some(""), "a"), "a");
+        assert_eq!(waiting_with(Some("a"), "b"), "a\n\nb");
+        assert_eq!(waiting_with(Some("a\n\nb"), "b"), "a\n\nb");
+        assert_eq!(waiting_with(Some("a"), &text::resent("b")), "a\n\nb");
+        assert_eq!(waiting_with(Some(&text::resent("a")), "b"), "a\n\nb");
+        // sent again a few times for the device; a restart's resend (true) only once
+        assert!(may_wait_again(&Value::Null) && may_wait_again(&json!(1)) && may_wait_again(&json!(2)));
+        assert!(!may_wait_again(&json!(3)) && !may_wait_again(&json!(true)));
+        assert_eq!(resends(&Value::Null) + 1, 1);
+        assert_eq!(resends(&json!(2)) + 1, 3);
+    }
     #[test]
     fn nothing_is_cut() {
         // a long answer and a huge tool output come out whole, across several messages

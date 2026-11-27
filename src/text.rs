@@ -260,6 +260,8 @@ pub fn exited_waiting(why: &str) -> String {
     sys_warn(&format!("agent 进程中断（可能是设备重启或断网）。设备恢复后会自动接着处理上一条消息，不必重发。{tail}"))
 }
 pub const DEVICE_BACK: &str = "设备已恢复，正在接着处理上一条消息。";
+/// a message whose agent could not start because its device does not answer: kept (daemon::keep_if_away)
+pub const KEPT_FOR_DEVICE: &str = "设备暂时连不上，这条消息已保留，设备恢复后会自动补发，不必重发。";
 pub fn exited(why: &str) -> String {
     let tail = if why.is_empty() { String::new() } else { format!("\n\n{why}") };
     sys_warn(&format!("agent 进程意外退出。下一条消息将恢复原会话。{tail}"))
