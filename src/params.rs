@@ -12,7 +12,7 @@ pub const PARAMS: &[Param] = &[
     Param { key: "topic_roles", label: "话题角色：「话题名=角色」，多条用；隔开（如 主协调=global）。启动该话题时在启动说明后追加 knowledge/exterior-<角色>.md；话题改名时自动更新", default: "全局=global" },
     Param { key: "test_prompt", label: "测试 agent 时发送的问题所在文件（相对 knowledge）", default: "exterior-test.md" },
     Param { key: "self_url", label: "设备访问 exterior 的地址（`exterior send` 使用；留空时，作为懒猫应用运行则用应用域名，直接运行则本机设备用 http://127.0.0.1:端口，远程设备无法使用）", default: "" },
-    Param { key: "schedules", label: "定时消息：每条「HH:MM|话题名|内容」，多条用 || 隔开；按 exterior 所在机器的时区（懒猫应用为旧金山时间），每天一次，exterior 到点把内容交给该话题的 agent", default: "" },
+    Param { key: "schedules", label: "定时消息：每条「HH:MM|话题名|内容」（每天一次）或「every 30m 09:00-18:00|话题名|内容」（按间隔重复，时间段可省，话题正忙时跳过），多条用 || 隔开；按 exterior 所在机器的时区（懒猫应用为旧金山时间），exterior 到点把内容交给该话题的 agent", default: "" },
     Param { key: "idle_compact_min", label: "闲置压缩：一轮结束后闲置多少分钟，exterior 让 agent 执行一次 /compact（0 为关闭；Claude Code 自己用 1 小时缓存的 0.9，即 54 分钟）", default: "54" },
     Param { key: "idle_compact_tokens", label: "闲置压缩：上下文累积到多少 token 才压缩（压缩后从头累积；Claude Code 自己的默认值是 20 万）", default: "200000" },
     Param { key: "relay_mark", label: "会话之间转发消息的分隔符", default: "→" },

@@ -1684,7 +1684,46 @@ fn pick_fallback(dev: &Value, list: &[String], tried: &[String], usage: &HashMap
 /// its time in exterior's time zone (so a restart around that time does not skip it, and setting one up in the
 /// evening does not fire it at once). The content goes to the topic's agent as a message from "定时"; exterior only
 /// passes it on.
+/// Repeating ones: "every 10m[ 09:00-18:00]|话题名|内容" fire every so many minutes (counted from the start of the
+/// window, or midnight), inside the window if there is one (it may run past midnight). A topic still in a turn, or
+/// with messages waiting, skips that time: nothing piles up.
 const SCHEDULE_LATE: i64 = 120;
+
+#[derive(Debug, Clone, PartialEq)]
+enum When { Daily(i64), Every { iv: i64, from: i64, len: i64 } }
+
+#[derive(Debug, Clone, PartialEq)]
+struct Sched { when: When, topic: String, content: String, key: String }
+
+fn hhmm(t: &str) -> Option<i64> {
+    let (h, m) = t.trim().split_once(':')?;
+    let (h, m): (i64, i64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+    (h < 24 && m < 60 && h >= 0 && m >= 0).then_some(h * 60 + m)
+}
+
+/// "10m", "2h", "90min" → minutes (1 minute to a day).
+fn interval(t: &str) -> Option<i64> {
+    let t = t.trim().to_lowercase();
+    let (n, mult) = if let Some(n) = t.strip_suffix("min") { (n, 1) } else if let Some(n) = t.strip_suffix('m') { (n, 1) } else if let Some(n) = t.strip_suffix('h') { (n, 60) } else { (t.as_str(), 1) };
+    let v = n.trim().parse::<i64>().ok()? * mult;
+    (1..=1440).contains(&v).then_some(v)
+}
+
+/// The time field of an entry: "HH:MM" or "every 10m[ HH:MM-HH:MM]".
+fn when_of(t: &str) -> Option<When> {
+    let t = t.trim();
+    let Some(rest) = t.strip_prefix("every ") else { return hhmm(t).map(When::Daily) };
+    let mut w = rest.split_whitespace();
+    let iv = interval(w.next()?)?;
+    let (from, len) = match w.next() {
+        None => (0, 1440),
+        Some(win) => { let (a, b) = win.split_once('-')?; let (a, b) = (hhmm(a)?, hhmm(b)?); (a, if a == b { 1440 } else { (b - a).rem_euclid(1440) }) }
+    };
+    if w.next().is_some() { return None; }
+    Some(When::Every { iv, from, len })
+}
+
+fn fmt_hm(m: i64) -> String { format!("{:02}:{:02}", m / 60, m % 60) }
 
 /// A topic was renamed: every setting that names it (schedules, topic_roles, global_topic) is changed to the new name,
 /// so nothing goes by the old one. Topics are otherwise kept by their chat id (notes, watches, queues), which a rename
@@ -1778,12 +1817,40 @@ pub fn schedule_cmd(what: &str, rest: &str) -> Result<String, String> {
 
 /// "07:30 exterior 开发 内容…" → ("07:30", topic, content). The topic is the longest known topic name the rest starts
 /// with, since names may have spaces; else the first word.
+/// Repeating: "every 10m [--from 09:00] [--to 18:00] 话题 内容" → ("every 10m 09:00-18:00", …); the window options
+/// may also come last.
 fn schedule_parse(s: &str, names: &[String]) -> Option<(String, String, String)> {
     let s = s.trim();
     let (at, rest) = s.split_once(char::is_whitespace)?;
-    let (h, m) = at.split_once(':')?;
-    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-    if h > 23 || m > 59 { return None; }
+    let (at, rest) = if at == "every" {
+        let (iv, mut rest) = rest.trim_start().split_once(char::is_whitespace)?;
+        let iv = interval(iv)?;
+        let (mut from, mut to) = (None, None);
+        loop {
+            let r = rest.trim_start();
+            let Some((flag, after)) = r.split_once(char::is_whitespace) else { break };
+            if flag != "--from" && flag != "--to" { break }
+            let (v, after) = after.trim_start().split_once(char::is_whitespace).unwrap_or((after.trim(), ""));
+            let v = hhmm(v)?;
+            if flag == "--from" { from = Some(v) } else { to = Some(v) }
+            rest = after;
+        }
+        // trailing "--from 09:00 --to 18:00"
+        let mut body = rest.trim().to_string();
+        loop {
+            let w: Vec<&str> = body.rsplitn(3, char::is_whitespace).collect();
+            if w.len() == 3 && (w[1] == "--from" || w[1] == "--to") && hhmm(w[0]).is_some() {
+                let v = hhmm(w[0]); if w[1] == "--from" { from = from.or(v) } else { to = to.or(v) }
+                body = w[2].trim_end().to_string();
+            } else { break }
+        }
+        let win = match (from, to) { (None, None) => String::new(), (f, t) => format!(" {}-{}", fmt_hm(f.unwrap_or(0)), fmt_hm(t.unwrap_or(f.unwrap_or(0)))) };
+        (format!("every {iv}m{win}"), body)
+    } else {
+        hhmm(at)?;
+        (at.to_string(), rest.to_string())
+    };
+    let at = if at.starts_with("every") { at } else { fmt_hm(hhmm(&at)?) };
     let rest = rest.trim_start();
     let mut known: Vec<String> = names.to_vec();
     known.sort_by_key(|n| std::cmp::Reverse(n.len()));
@@ -1791,24 +1858,36 @@ fn schedule_parse(s: &str, names: &[String]) -> Option<(String, String, String)>
         .find_map(|n| rest.strip_prefix(n.as_str()).filter(|b| b.starts_with(char::is_whitespace)).map(|b| (n.clone(), b.trim().to_string())))
         .or_else(|| rest.split_once(char::is_whitespace).map(|(t, b)| (t.to_string(), b.trim().to_string())))?;
     if body.is_empty() { return None; }
-    Some((format!("{h:02}:{m:02}"), topic, body))
+    Some((at, topic, body))
 }
 
-fn schedules(spec: &str) -> Vec<(i64, String, String)> {
+fn schedules(spec: &str) -> Vec<Sched> {
     spec.split("||").filter_map(|e| {
         let mut f = e.trim().splitn(3, '|');
         let (t, topic, content) = (f.next()?.trim(), f.next()?.trim(), f.next()?.trim());
-        let (h, m) = t.split_once(':')?;
-        let (h, m): (i64, i64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
-        (h < 24 && m < 60 && !topic.is_empty() && !content.is_empty()).then(|| (h * 60 + m, topic.to_string(), content.to_string()))
+        if topic.is_empty() || content.is_empty() { return None; }
+        let when = when_of(t)?;
+        // a daily one keeps the key it always had, so what fired today is still known after an upgrade
+        let key = match &when { When::Daily(at) => format!("{at}|{topic}|{content}"), When::Every { .. } => format!("{t}|{topic}|{content}") };
+        Some(Sched { when, topic: topic.to_string(), content: content.to_string(), key })
     }).collect()
 }
 
-/// Which schedules are due now: (minute of day, day number) in local time → entries to fire, given what fired today.
-fn due(list: &[(i64, String, String)], minute: i64, day: i64, fired: &Value) -> Vec<(String, String, String)> {
-    list.iter().filter(|(at, _, _)| minute >= *at && minute - at <= SCHEDULE_LATE).filter_map(|(at, topic, content)| {
-        let key = format!("{at}|{topic}|{content}");
-        (fired[&key].as_i64() != Some(day)).then(|| (key, topic.clone(), content.clone()))
+/// Which schedules are due now, given the local time in minutes since the epoch and what has fired (key → the day
+/// for a daily one, the minute of the time for a repeating one): (key, mark to keep, topic, content, repeating).
+fn due(list: &[Sched], abs_min: i64, fired: &Value) -> Vec<(String, i64, String, String, bool)> {
+    let (minute, day) = (abs_min.rem_euclid(1440), abs_min.div_euclid(1440));
+    list.iter().filter_map(|s| match s.when {
+        When::Daily(at) => (minute >= at && minute - at <= SCHEDULE_LATE && fired[&s.key].as_i64() != Some(day))
+            .then(|| (s.key.clone(), day, s.topic.clone(), s.content.clone(), false)),
+        When::Every { iv, from, len } => {
+            let off = (minute - from).rem_euclid(1440);
+            if off > len || (len == 1440 && off >= 1440) { return None; }
+            let slot = abs_min - off % iv;
+            // late by at most a tick or two (a restart): an older time is not made up
+            (abs_min - slot <= iv.min(SCHEDULE_LATE) / 2 + 1 && fired[&s.key].as_i64() != Some(slot))
+                .then(|| (s.key.clone(), slot, s.topic.clone(), s.content.clone(), true))
+        }
     }).collect()
 }
 
@@ -1818,11 +1897,13 @@ fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     let local = store::now() as i64 + crate::web::offset();
     let mut fired = store::state("schedules");
     if !fired.is_object() { fired = json!({}); }
-    for (key, topic, content) in due(&list, local % 86400 / 60, local / 86400, &fired) {
-        fired[&key] = json!(local / 86400);
+    for (key, mark, topic, content, repeating) in due(&list, local.div_euclid(60), &fired) {
+        fired[&key] = json!(mark);
         store::set_state("schedules", fired.clone());
-        let tid = sessions.lock().unwrap().values().find(|s| !s.deleted && s.name == topic).map(|s| s.tid.clone());
-        let Some(tid) = tid else { store::log(&format!("schedule: no topic named {topic}")); continue };
+        let found = sessions.lock().unwrap().values().find(|s| !s.deleted && s.name == topic).map(|s| (s.tid.clone(), s.pending || s.hold));
+        let Some((tid, busy)) = found else { store::log(&format!("schedule: no topic named {topic}")); continue };
+        // a repeating one is skipped while the topic is busy, so they do not pile up in its queue
+        if repeating && (busy || !queue_get(&tid).is_empty()) { store::log(&format!("schedule skipped ({topic} busy): {}", content.chars().take(40).collect::<String>())); continue; }
         store::log(&format!("schedule -> {topic}: {}", content.chars().take(60).collect::<String>()));
         send(own, sessions, &tid, &text::sys(&text::scheduled(&content)));
         // a scheduled turn is a turn like any other: an idle compaction may follow it (some topics have no other)
@@ -2523,6 +2604,13 @@ mod tests {
         assert_eq!(schedule_parse("25:00 主协调 x", &names), None);
         assert_eq!(schedule_parse("08:00 主协调", &names), None);
         assert!(crate::text::schedule_list(&["07:30|整理|整理".into()]).contains("1. 07:30 | 整理 | 整理"));
+        // repeating
+        assert_eq!(schedule_parse("every 10m exterior 开发 跑一下", &names), Some(("every 10m".into(), "exterior 开发".into(), "跑一下".into())));
+        assert_eq!(schedule_parse("every 2h --from 9:00 --to 18:00 主协调 看看", &names), Some(("every 120m 09:00-18:00".into(), "主协调".into(), "看看".into())));
+        assert_eq!(schedule_parse("every 30m 主协调 看看 --from 22:00 --to 03:00", &names), Some(("every 30m 22:00-03:00".into(), "主协调".into(), "看看".into())));
+        assert_eq!(schedule_parse("every 0m 主协调 x", &names), None);
+        assert_eq!(schedule_parse("every 10m --from 25:00 主协调 x", &names), None);
+        assert!(crate::text::schedule_list(&["every 30m 09:00-18:00|抢卡|跑".into()]).contains("1. 每 30 分钟（09:00–18:00）| 抢卡 | 跑"));
     }
     #[test]
     fn watch_all() {
@@ -2552,16 +2640,39 @@ mod tests {
     #[test]
     fn schedule_times() {
         let l = schedules(" 07:30|整理|整理 inbox || bad || 25:00|x|y || 8:05|主协调|a|b ");
-        assert_eq!(l, vec![(450, "整理".into(), "整理 inbox".into()), (485, "主协调".into(), "a|b".into())]);
+        assert_eq!(l.iter().map(|s| (s.when.clone(), s.topic.as_str(), s.content.as_str())).collect::<Vec<_>>(),
+                   vec![(When::Daily(450), "整理", "整理 inbox"), (When::Daily(485), "主协调", "a|b")]);
         let none = json!({});
-        assert!(due(&l, 449, 10, &none).is_empty());
-        assert_eq!(due(&l, 450, 10, &none).len(), 1);
-        assert_eq!(due(&l, 450 + SCHEDULE_LATE, 10, &none).len(), 2);
-        assert!(due(&l, 450 + SCHEDULE_LATE + 1, 10, &none).iter().all(|d| d.1 == "主协调"));
-        // once a day
+        let d = |m: i64, day: i64, f: &Value| due(&l, day * 1440 + m, f);
+        assert!(d(449, 10, &none).is_empty());
+        assert_eq!(d(450, 10, &none).len(), 1);
+        assert_eq!(d(450 + SCHEDULE_LATE, 10, &none).len(), 2);
+        assert!(d(450 + SCHEDULE_LATE + 1, 10, &none).iter().all(|x| x.2 == "主协调"));
+        // once a day, under the key it always had
         let fired = json!({"450|整理|整理 inbox": 10});
-        assert!(due(&l, 460, 10, &fired).is_empty());
-        assert_eq!(due(&l, 460, 11, &fired).len(), 1);
+        assert!(d(460, 10, &fired).is_empty());
+        assert_eq!(d(460, 11, &fired).len(), 1);
+        // every 30 minutes from 09:00 to 18:00, both ends included
+        let e = schedules("every 30m 09:00-18:00|抢卡|跑");
+        let at = |h: i64, m: i64, f: &Value| due(&e, 10 * 1440 + h * 60 + m, f);
+        assert!(at(8, 59, &none).is_empty());
+        assert_eq!(at(9, 0, &none)[0].1, 10 * 1440 + 540);
+        assert_eq!(at(9, 1, &none).len(), 1, "a tick late still fires");
+        assert!(at(9, 20, &none).is_empty(), "far from a time: nothing made up");
+        assert_eq!(at(18, 0, &none).len(), 1);
+        assert!(at(18, 1, &none).is_empty() && at(18, 30, &none).is_empty());
+        let fired = json!({"every 30m 09:00-18:00|抢卡|跑": 10 * 1440 + 540});
+        assert!(at(9, 1, &fired).is_empty(), "once per time");
+        assert_eq!(at(9, 30, &fired).len(), 1);
+        // a window past midnight; no window: all day
+        let n = schedules("every 60m 22:00-02:00|抢卡|跑");
+        assert_eq!(due(&n, 10 * 1440 + 23 * 60, &none).len(), 1);
+        assert_eq!(due(&n, 11 * 1440 + 60, &none).len(), 1);
+        assert!(due(&n, 11 * 1440 + 180, &none).is_empty());
+        let a = schedules("every 10m|抢卡|跑");
+        assert_eq!(due(&a, 10 * 1440, &none).len(), 1);
+        assert_eq!(due(&a, 10 * 1440 + 1430, &none).len(), 1);
+        assert!(schedules("every 10m 9-18|抢卡|跑").is_empty());
     }
 
     #[test]
