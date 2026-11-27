@@ -323,31 +323,20 @@ pub fn watching(list: &[String]) -> String {
 pub fn watch_on(c: &str) -> String { format!("开始盯 {}：有新消息时，exterior 会攒一小批交给你", watch_name(c)) }
 pub fn watch_off(c: &str) -> String { format!("不再盯 {}", watch_name(c)) }
 pub fn watch_muted(c: &str) -> String { format!("已排除（静音）{c}：盯全部会话时不再收到它的消息；再 exterior watch 它一次即恢复") }
-pub const SCHEDULE_USAGE: &str = "用法：exterior schedule list | exterior schedule add <HH:MM> <话题名> <内容> | exterior schedule add every <10m|2h> [--from HH:MM --to HH:MM] <话题名> <内容> | exterior schedule rm <编号>（时间按 exterior 所在机器的时区，懒猫上是旧金山时间；按间隔重复的，话题正忙时跳过那一次）";
+pub const SCHEDULE_USAGE: &str = "用法：exterior schedule list | exterior schedule add <HH:MM> <话题名> <内容> | exterior schedule rm <编号>（时间按 exterior 所在机器的时区，懒猫上是旧金山时间）";
 pub const SCHEDULE_BARS: &str = "内容里不能有「||」（它是定时消息之间的分隔符）";
 pub fn schedule_list(entries: &[String]) -> String {
     if entries.is_empty() { return "没有定时消息".into(); }
-    let mut t = String::from("定时消息（HH:MM 每天一次；「每 N 分钟」按间隔重复，话题正忙时跳过那一次；时间按 exterior 所在机器的时区，懒猫上是旧金山时间）：");
-    for (i, e) in entries.iter().enumerate() { t.push_str(&format!("\n{}. {}", i + 1, schedule_line(e))); }
+    let mut t = String::from("定时消息（每天一次，时间按 exterior 所在机器的时区，懒猫上是旧金山时间）：");
+    for (i, e) in entries.iter().enumerate() {
+        let mut f = e.splitn(3, '|');
+        let (at, topic, body) = (f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim());
+        t.push_str(&format!("\n{}. {at} | {topic} | {body}", i + 1));
+    }
     t
 }
-/// One entry as shown: "every 30m 09:00-18:00" reads 每 30 分钟（09:00–18:00）.
-fn schedule_line(e: &str) -> String {
-    let mut f = e.splitn(3, '|');
-    let (at, topic, body) = (f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim());
-    let at = match at.strip_prefix("every ") {
-        Some(r) => {
-            let mut w = r.split_whitespace();
-            let iv = w.next().unwrap_or("").trim_end_matches('m').to_string();
-            let iv = match iv.parse::<u32>() { Ok(m) if m % 60 == 0 => format!("每 {} 小时", m / 60), Ok(m) => format!("每 {m} 分钟"), _ => r.to_string() };
-            match w.next() { Some(win) => format!("{iv}（{}）", win.replace('-', "–")), None => format!("{iv} ") }
-        }
-        None => format!("{at} "),
-    };
-    format!("{at}| {topic} | {body}")
-}
-pub fn schedule_added(n: usize, e: &str) -> String { format!("已添加第 {n} 条：{}", schedule_line(e)) }
-pub fn schedule_removed(n: usize, e: &str) -> String { format!("已删除第 {n} 条：{}", schedule_line(e)) }
+pub fn schedule_added(n: usize, e: &str) -> String { format!("已添加第 {n} 条：{}", e.replace('|', " | ")) }
+pub fn schedule_removed(n: usize, e: &str) -> String { format!("已删除第 {n} 条：{}", e.replace('|', " | ")) }
 pub fn schedule_no_topic(t: &str, near: &str) -> String {
     if near.is_empty() { format!("没有叫「{t}」的话题；话题名要和 Telegram 里的一致（含空格）") } else { format!("没有叫「{t}」的话题。名字相近的有：{near}") }
 }

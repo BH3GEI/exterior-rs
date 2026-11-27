@@ -167,7 +167,7 @@ exit $rc"#);
 # exterior draft <会话ID或名字> <内容>：写一条 brief 草稿等 Yao 处理；exterior draft list；exterior draft rm <编号>。
 # exterior schedule list / add <HH:MM> <话题名> <内容> / rm <编号>：每天定时发给某个话题的消息（旧金山时间）。
 # 由 exterior 安装，每次启动时覆盖。
-USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM 或 every 10m [--from HH:MM --to HH:MM]> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d]'
+USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d]'
 usage() {{ echo "$USAGE" >&2; exit 2; }}
 # --help / -h anywhere: the usage, nothing sent
 # (send: only in place of the topic; what it sends may say --help)
@@ -193,7 +193,7 @@ fn send_ps1(dev: &Value) -> String {
     // with a byte order mark: Windows PowerShell reads a file without one in the local code page
     format!("\u{feff}{}", format!(r#"# exterior send <话题名> <内容>：经 exterior 给其他话题发消息，自动署名。内容里写 ![说明](路径) 可附图片或文件。
 # 由 exterior 安装，每次启动时覆盖。
-$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM 或 every 10m [--from HH:MM --to HH:MM]> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d]'
+$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d]'
 $cmd = [string]$args[0]; $to = ''; $text = ''
 $help = if ($cmd -eq 'send') {{ $args.Count -ge 2 -and ($args[1] -eq '--help' -or $args[1] -eq '-h') }} else {{ [bool]($args | Where-Object {{ $_ -eq '--help' -or $_ -eq '-h' }}) }}
 if ($help) {{ [Console]::Out.WriteLine($usage); exit 0 }}
