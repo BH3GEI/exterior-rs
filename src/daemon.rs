@@ -667,10 +667,29 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
     if name.is_empty() || name.starts_with('-') { return Err(text::TOPIC_USAGE.into()); }
     let err = |(c, v): (u16, Value)| format!("{c} {}", v["error"].as_str().or(v["message"].as_str()).map(String::from).unwrap_or_else(|| v.to_string()));
     match what {
+        // `exterior topic open <话题> [--agent X] [--model M]`: the first turn runs on that agent (and model); without
+        // --agent, cc0 if a claude account has room, else pi (default_agent)
         "open" => {
+            let (name, want_agent, want_model) = open_args(name);
+            if name.is_empty() { return Err(text::TOPIC_USAGE.into()); }
+            let defdev = store::config()["devices"][0].clone();
+            let agent = match &want_agent {
+                Some(a) => { if store::agent(&defdev, a).is_none() { return Err(text::no_such_agent(a, &agent_names(defdev["name"].as_str().unwrap_or("")).join("、"))); } a.clone() }
+                None => default_agent(&defdev),
+            };
             let v = brief::post("/api/bots/user_topic", json!({"name": name})).map_err(err)?;
+            let chat = v["chat"].as_str().unwrap_or("").to_string();
+            if !chat.is_empty() && store::note(&chat)["agent"].is_null() {
+                store::note_set(&chat, "agent", json!(agent));
+                if let Some(m) = &want_model {
+                    let claude = store::agent(&defdev, &agent).is_some_and(|a| a["kind"] == "claude");
+                    // a relay model on claude: for the first session only, as /model does; anything else is the topic's
+                    if claude && agents::looks_relay(m) { agents::set_temp_model(&chat, m); } else { store::note_set(&chat, "model", json!(m)); }
+                }
+                store::log(&format!("open {name}: agent {agent}{}", want_model.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()));
+            }
             if let Some(s) = LIVE.lock().unwrap().clone() { refresh(&s); }
-            Ok(text::topic_opened(name, v["chat"].as_str().unwrap_or("?"), v["link"].as_str().unwrap_or("")))
+            Ok(text::topic_opened_with(&name, v["chat"].as_str().unwrap_or("?"), v["link"].as_str().unwrap_or(""), &agent, want_model.as_deref()))
         }
         // `exterior topic agent <话题> <agent>`: switch a topic's agent as the user would with /exterior_agent (the
         // context is handed over); only between turns, so a running turn is never cut off
@@ -1648,6 +1667,45 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
             release(sessions, own, tx, chat);
         }
     }
+}
+
+/// "名字 --agent pi --model x" → (name, agent, model); the options may come anywhere after the name's words.
+fn open_args(s: &str) -> (String, Option<String>, Option<String>) {
+    let w: Vec<&str> = s.split_whitespace().collect();
+    let (mut name, mut agent, mut model) = (vec![], None, None);
+    let mut i = 0;
+    while i < w.len() {
+        match w[i] {
+            "--agent" if i + 1 < w.len() => { agent = Some(w[i + 1].to_string()); i += 2; }
+            "--model" if i + 1 < w.len() => { model = Some(w[i + 1].to_string()); i += 2; }
+            x => { name.push(x); i += 1; }
+        }
+    }
+    (name.join(" "), agent, model)
+}
+
+/// A new topic's agent when none is given: the device's first agent (cc0) if one of its claude accounts has room
+/// (5 hours under 90 %, 7 days under WEEK_LAST %, by the usage cache; unknown counts as room), else pi.
+fn default_agent(dev: &Value) -> String {
+    let first = dev["agents"][0]["name"].as_str().unwrap_or("").to_string();
+    let Some(row) = store::agent(dev, &first) else { return first };
+    if row["kind"] != "claude" { return first; }
+    let pi = dev["agents"].as_array().into_iter().flatten().find(|a| a["kind"] == "pi").and_then(|a| a["name"].as_str().map(String::from));
+    let Some(pi) = pi else { return first };
+    let accounts: Vec<String> = row["fallback"].as_str().unwrap_or("").split(',').map(|x| x.trim().to_string())
+        .filter(|n| store::agent(dev, n).is_some_and(|a| a["kind"] == "claude")).collect();
+    if room(&cc_usage(dev), &accounts, store::now() as i64) { first } else { pi }
+}
+fn room(usage: &HashMap<String, (i64, i64, String, i64, i64)>, accounts: &[String], now: i64) -> bool {
+    if accounts.is_empty() { return true; }
+    accounts.iter().any(|n| match usage.get(n) {
+        None => true,
+        Some((_, _, st, _, _)) if st != "ok" => false,
+        Some((h, w, _, r5, r7)) => {
+            let (h, w) = (if *r5 > 0 && *r5 <= now { 0 } else { *h }, if *r7 > 0 && *r7 <= now { 0 } else { *w });
+            h < 90 && w < WEEK_LAST
+        }
+    })
 }
 
 /// The claude accounts' usage cache (cc_usage): "cc3" → (5h %, 7d %, state, 5h reset, 7d reset).
@@ -2704,6 +2762,22 @@ mod tests {
         assert_eq!(near_names("主协调", &names), vec!["主协调 A", "主协调 B"]);
         assert_eq!(near_names("exterior", &names), vec!["exterior 开发"]);
         assert!(near_names("完全无关", &names).is_empty());
+    }
+    #[test]
+    fn open_options() {
+        assert_eq!(open_args("美工 新话题 --agent pi --model relay/auto"), ("美工 新话题".into(), Some("pi".into()), Some("relay/auto".into())));
+        assert_eq!(open_args("--model x 话题"), ("话题".into(), None, Some("x".into())));
+        assert_eq!(open_args("只有名字"), ("只有名字".into(), None, None));
+        let now = 1000;
+        let mut u = HashMap::new();
+        u.insert("cc1".to_string(), (95, 10, "ok".to_string(), now + 10, now + 10));
+        u.insert("cc2".to_string(), (10, 90, "ok".to_string(), now + 10, now + 10));
+        u.insert("cc3".to_string(), (0, 0, "disabled".to_string(), 0, 0));
+        let l = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(!room(&u, &l(&["cc1", "cc2", "cc3"]), now), "all full or nearly: pi");
+        u.insert("cc1".to_string(), (95, 10, "ok".to_string(), now - 1, now + 10));
+        assert!(room(&u, &l(&["cc1", "cc2"]), now), "a 5-hour window that has reset");
+        assert!(room(&u, &l(&["cc9"]), now), "unknown counts as room");
     }
     #[test]
     fn relay_models() {
