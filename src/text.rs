@@ -46,7 +46,6 @@ pub fn commands_head(agent: &str, kind: &str, n: usize, page: usize, pages: usiz
     format!("{agent}（{kind}）的命令，共 {n} 条{p}。点按钮即原样发出；不在列表里的命令手动输入也照样转发。")
 }
 pub const MENU_ACCOUNT: &str = "exterior · 换一个 claude 账号继续当前会话";
-pub fn exhausted(acct: &str, why: &str) -> String { format!("{acct} 的额度已用完：{why}。可以换一个账号继续当前会话，上一条消息会自动重发；也可以等额度重置。") }
 pub fn choose_account(cur: &str, age_min: u64) -> String { format!("当前账号 {cur}。选择要换到的账号（用量是 {age_min} 分钟前的数据）：") }
 pub const NO_ACCOUNTS: &str = "没有其他可用的 claude 账号。";
 pub fn accounts_failed(e: &str) -> String { format!("读不到各账号的用量：{e}") }
@@ -494,6 +493,12 @@ pub fn extension_notice(m: &str) -> String { format!("pi 扩展提示：{m}") }
 pub fn dialog_cancelled(kind: &str, title: &str) -> String {
     let what = match kind { "select" => "选择", "confirm" => "确认", _ => "输入" };
     format!("pi 扩展请求你进行{what}：「{title}」。exterior 目前无法转交此类请求，已将其取消。")
+}
+pub fn resumed_after_user(m: &str) -> String { format!("（这条消息刚才处理到一半，被 Yao 的消息打断了，现在接着处理，已做完的部分不必重做。）\n\n{m}") }
+pub fn rotating(from: &str, why: &str, to: &str) -> String { format!("{from} 的额度已用完（{why}），自动换到 {to} 继续。") }
+pub fn exhausted_all(acct: &str, why: &str, left: Option<i64>) -> String {
+    let when = left.filter(|l| *l > 0).map(|l| format!("最早约 {} 小时 {} 分钟后有账号恢复。", l / 3600, l % 3600 / 60)).unwrap_or_default();
+    format!("{acct} 的额度已用完：{why}。备选账号也都没有余量了。{when}可以手动换一个账号继续当前会话，上一条消息会自动重发；也可以等额度重置。")
 }
 /// What exterior says to the agent to carry on a turn that a network error cut off.
 pub const NET_CONTINUE: &str = "继续（上一轮因网络或服务错误中断，exterior 自动续上）";

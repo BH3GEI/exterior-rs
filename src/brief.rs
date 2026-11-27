@@ -106,11 +106,12 @@ pub fn post(path: &str, body: Value) -> Result<Value, (u16, Value)> { call("POST
 static HOLD: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// The queue. Every post waits here for a slot, tg_gap_ms after the previous one, so we stay under Telegram's
-/// per-group limit instead of running into it. Who gets the next slot: an urgent caller (the user is waiting for
-/// it, see `urgent`) before the others, otherwise in order of arrival. So that the others are not starved, one of
-/// them gets the slot after every STARVE urgent ones.
-/// next: the earliest moment the next post may go out; waiting: (ticket, urgent) in order of arrival.
-struct Queue { next: Option<std::time::Instant>, waiting: Vec<(u64, bool)>, ticket: u64, urgent_run: u32 }
+/// per-group limit instead of running into it. Who gets the next slot goes by priority (see `priority`), then by
+/// order of arrival: P0 (what the user himself waits for: his turn's words, the seen mark) always first; then P1
+/// (a background turn's conclusion, the steps of the user's turn) before P2 (a background turn's steps, retry
+/// notices, copies of relayed messages), except that after every STARVE P1 one waiting P2 goes, so none starves.
+/// next: the earliest moment the next post may go out; waiting: (ticket, priority) in order of arrival.
+struct Queue { next: Option<std::time::Instant>, waiting: Vec<(u64, u8)>, ticket: u64, urgent_run: u32 }
 static Q: std::sync::Mutex<Queue> = std::sync::Mutex::new(Queue { next: None, waiting: Vec::new(), ticket: 0, urgent_run: 0 });
 static FREED: std::sync::Condvar = std::sync::Condvar::new();
 const STARVE: u32 = 3;
@@ -124,28 +125,34 @@ fn queue() -> std::sync::MutexGuard<'static, Queue> { Q.lock().unwrap_or_else(|e
 impl Queue {
     /// The ticket that gets the next slot.
     fn pick(&self) -> Option<u64> {
-        let first = |u: bool| self.waiting.iter().find(|w| w.1 == u).map(|w| w.0);
-        if self.urgent_run >= STARVE { if let Some(t) = first(false) { return Some(t); } }
-        first(true).or_else(|| first(false))
+        let first = |p: u8| self.waiting.iter().find(|w| w.1 == p).map(|w| w.0);
+        if let Some(t) = first(0) { return Some(t); }
+        if self.urgent_run >= STARVE { if let Some(t) = first(2) { return Some(t); } }
+        first(1).or_else(|| first(2))
     }
 }
 
 thread_local! {
-    /// Whether this thread's posts are urgent, asked again while they wait. A thread that did not say is urgent:
-    /// that is exterior answering a user's command directly.
-    static URGENT: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+    /// This thread's posts' priority (0 highest), asked again while they wait. A thread that did not say is P0:
+    /// that is exterior answering a user's command directly, or marking his message seen.
+    static URGENT: std::cell::RefCell<Option<Box<dyn Fn() -> u8>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` with this thread's posts urgent while `urgent()` says so.
-pub fn with_urgency<T>(urgent: impl Fn() -> bool + 'static, f: impl FnOnce() -> T) -> T {
+/// Run `f` with this thread's posts at the priority `prio()` says (0, 1 or 2).
+pub fn with_priority<T>(prio: impl Fn() -> u8 + 'static, f: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset { fn drop(&mut self) { URGENT.with(|u| *u.borrow_mut() = None); } }
-    URGENT.with(|u| *u.borrow_mut() = Some(Box::new(urgent)));
+    URGENT.with(|u| *u.borrow_mut() = Some(Box::new(prio)));
     let _r = Reset;
     f()
 }
 
-fn urgent() -> bool { URGENT.with(|u| u.borrow().as_ref().map(|f| f()).unwrap_or(true)) }
+/// Run `f` with this thread's posts P1 while `urgent()` says so, P2 otherwise.
+pub fn with_urgency<T>(urgent: impl Fn() -> bool + 'static, f: impl FnOnce() -> T) -> T {
+    with_priority(move || if urgent() { 1 } else { 2 }, f)
+}
+
+fn priority() -> u8 { URGENT.with(|u| u.borrow().as_ref().map(|f| f()).unwrap_or(0)).min(2) }
 
 /// The queue is congested: what waits for a slot (and a hold from Telegram) would take longer than BUSY to go out.
 pub fn busy() -> bool {
@@ -171,7 +178,7 @@ fn slot(wait: bool) -> bool {
         q.next = Some(now + gap);
         return true;
     }
-    let mut high = urgent();
+    let mut high = priority();
     let mut q = queue();
     let me = q.ticket;
     q.ticket += 1;
@@ -188,15 +195,16 @@ fn slot(wait: bool) -> bool {
         let free = q.next.is_none_or(|t| t <= now);
         if free && q.pick() == Some(me) {
             q.waiting.retain(|w| w.0 != me);
-            let others = q.waiting.iter().any(|w| !w.1);
-            q.urgent_run = if high && others { q.urgent_run + 1 } else { 0 };
+            // P1 in a row while a P2 waits; a P0 does not count (it never waits for the others anyway)
+            let low = q.waiting.iter().any(|w| w.1 == 2);
+            q.urgent_run = match high { 0 => q.urgent_run, 1 if low => q.urgent_run + 1, _ => 0 };
             q.next = Some(now + gap);
             return true;
         }
         let d = q.next.filter(|_| !free).map_or(RECHECK, |t| (t - now).min(RECHECK));
         drop(FREED.wait_timeout(q, d).unwrap_or_else(|e| e.into_inner()).0);
         // asked with the queue unlocked: the answer may take other locks
-        high = urgent();
+        high = priority();
     }
 }
 
@@ -323,7 +331,7 @@ mod tests {
         let hs: Vec<_> = who.iter().enumerate().map(|(i, w)| {
             let (g, f, w) = (got.clone(), flag.clone(), *w);
             let h = std::thread::spawn(move || {
-                let ok = match w.as_bytes()[0] { b'u' => slot(true), b'x' => with_urgency(move || f.load(Ordering::SeqCst), || slot(true)), _ => with_urgency(|| false, || slot(true)) };
+                let ok = match w.as_bytes()[0] { b'p' => slot(true), b'u' => with_priority(|| 1, || slot(true)), b'x' => with_urgency(move || f.load(Ordering::SeqCst), || slot(true)), _ => with_urgency(|| false, || slot(true)) };
                 assert!(ok);
                 // the next slot is a gap away: there is time to note this one first
                 g.lock().unwrap().push(w);
@@ -332,8 +340,8 @@ mod tests {
             h
         }).collect();
         late(&flag);
-        let urgent = who.iter().filter(|w| w.starts_with('u') || (w.starts_with('x') && flag.load(Ordering::SeqCst))).count();
-        until(&|q| q.waiting.iter().filter(|w| w.1).count() == urgent);
+        let urgent = who.iter().filter(|w| w.starts_with('u') || w.starts_with('p') || (w.starts_with('x') && flag.load(Ordering::SeqCst))).count();
+        until(&|q| q.waiting.iter().filter(|w| w.1 < 2).count() == urgent);
         queue().next = None;
         FREED.notify_all();
         for h in hs { h.join().unwrap(); }
@@ -355,6 +363,8 @@ mod tests {
         assert_eq!(line_up(&["l1", "l2", "u1", "l3", "u2"], none), vec!["u1", "u2", "l1", "l2", "l3"]);
         // a caller that becomes urgent while it waits goes next
         assert_eq!(line_up(&["l1", "l2", "x1", "l3"], |f| f.store(true, std::sync::atomic::Ordering::SeqCst)), vec!["x1", "l1", "l2", "l3"]);
+        // P0 goes before everything, with no giving way to the others, and does not count towards STARVE
+        assert_eq!(line_up(&["l1", "u1", "p1", "u2", "p2", "p3", "p4", "u3", "u4"], none), vec!["p1", "p2", "p3", "p4", "u1", "u2", "u3", "l1", "u4"]);
         assert!(queue().waiting.is_empty());
         // a post that must not wait gets a slot only when it is free
         queue().next = None;

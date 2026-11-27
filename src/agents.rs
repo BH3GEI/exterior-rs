@@ -384,6 +384,8 @@ impl Agent {
                         let w = crate::usage::codex_windows(&p["rateLimits"]);
                         if !w.is_empty() { let _ = tx.send(Ev::Quota { tid: tid.clone(), windows: w }); }
                         let _ = tx.send(Ev::Step { tid: tid.clone(), gen, title: text::event_title("rateLimits"), body: pretty(&p["rateLimits"]) });
+                        // a limit reached: exterior moves the topic on to its fallback (see daemon::rotate)
+                        if let Some(r) = p["rateLimits"]["rateLimitReachedType"].as_str() { let _ = tx.send(Ev::Exhausted { tid: tid.clone(), gen, why: text::limit_reached(r, "") }); }
                         for t in limits.update(&p["rateLimits"]) { let _ = tx.send(Ev::Note { tid: tid.clone(), gen, text: t }); }
                     }
                     "mcpServer/startupStatus/updated" if p["status"] == "failed" => {
@@ -1316,6 +1318,12 @@ pub fn transient(e: &str) -> bool {
     !ACCOUNT.iter().any(|k| e.contains(k)) && NET.iter().any(|k| e.contains(k))
 }
 
+/// A turn that ended because the account's quota is used up (said only in the error by pi, agy, codex).
+pub fn quota_error(e: &str) -> bool {
+    let e = e.to_lowercase();
+    ["usage limit", "quota", "limit reached", "credit balance", "insufficient credits", "out of credits", "resource_exhausted", "resource exhausted"].iter().any(|k| e.contains(k))
+}
+
 /// Whether a retry is worth a message: every one is (nothing is held back).
 fn worth_noting(_attempt: i64) -> bool { true }
 
@@ -1476,6 +1484,7 @@ mod note_tests {
                   "Request timed out.", "API Error: 503 Service Unavailable", "fetch failed"] { assert!(super::transient(e), "{e}"); }
         for e in ["API Error: 401 authentication_error", "Claude AI usage limit reached|1795700000", "API Error: 403 forbidden",
                   "API Error: 400 prompt is too long", "You've hit your usage limit", "quota exceeded"] { assert!(!super::transient(e), "{e}"); }
+        assert!(super::quota_error("Individual quota reached") && super::quota_error("You've hit your usage limit") && !super::quota_error("ECONNRESET"));
         assert_eq!(claude_note(&json!({"type":"assistant"})), None);
     }
 }

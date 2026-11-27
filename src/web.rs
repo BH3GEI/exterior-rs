@@ -206,7 +206,7 @@ fn devices_page() -> String {
 <span data-k="dev:{}">{}</span></div>"#,
             esc(dn), esc(d["host"].as_str().unwrap_or("")), d["port"].as_u64().unwrap_or(22), esc(d["user"].as_str().unwrap_or("")),
             if has_pw { "（已加密保存）" } else { "" }, if has_pw { "如不修改请留空" } else { "" }, esc(d["root"].as_str().unwrap_or("")), esc(dn), esc(dn), result_cell(conn)));
-        body.push_str(&format!("<h2>Agent{}</h2><div class=\"row\"><form class=\"inline\" method=\"post\" action=\"/agents/testall\"><input type=\"hidden\" name=\"i\" value=\"{i}\"><button>全部测试</button></form><span class=\"mute\">依次测试本设备上的所有 agent</span></div><table><tr><th>名称</th><th>启动命令</th><th>类型</th><th></th><th>测试结果</th></tr>", if i == 0 { "（第一行为新话题的默认 agent）" } else { "" }, i = i));
+        body.push_str(&format!("<h2>Agent{}</h2><div class=\"row\"><form class=\"inline\" method=\"post\" action=\"/agents/testall\"><input type=\"hidden\" name=\"i\" value=\"{i}\"><button>全部测试</button></form><span class=\"mute\">依次测试本设备上的所有 agent</span></div><table><tr><th>名称</th><th>启动命令</th><th>类型</th><th title=\"额度用完时依次尝试的 agent，逗号分隔\">Fallback</th><th></th><th>测试结果</th></tr>", if i == 0 { "（第一行为新话题的默认 agent）" } else { "" }, i = i));
         for (j, a) in d["agents"].as_array().into_iter().flatten().enumerate() {
             let an = a["name"].as_str().unwrap_or("");
             let r = &tests[format!("agent:{dn}:{an}")];
@@ -215,13 +215,14 @@ fn devices_page() -> String {
             let opts: String = Kind::ALL.iter().map(|k| format!("<option value=\"{}\"{}>{}</option>", k.name(), if k.name() == kind { " selected" } else { "" }, k.label())).collect();
             body.push_str(&format!(r#"<tr><form method="post" action="/agents/save"><input type="hidden" name="i" value="{i}"><input type="hidden" name="j" value="{j}">
 <td><input name="name" value="{}" size="8"></td><td><input name="command" value="{}" size="22"></td><td><select name="kind">{opts}</select></td>
+<td><input name="fallback" value="{}" size="14" placeholder="如 cc1,cc2"></td>
 <td style="white-space:nowrap"><button>保存</button></form>
 <form class="inline" method="post" action="/agents/test"><input type="hidden" name="i" value="{i}"><input type="hidden" name="j" value="{j}"><button>测试</button></form>
 <form class="inline" method="post" action="/agents/delete"><input type="hidden" name="i" value="{i}"><input type="hidden" name="j" value="{j}"><button class="danger">删除</button></form></td>
-<td data-k="a:{}:{}">{}</td></tr>"#, esc(an), esc(a["command"].as_str().unwrap_or("")), esc(dn), esc(an), result_cell(r)));
+<td data-k="a:{}:{}">{}</td></tr>"#, esc(an), esc(a["command"].as_str().unwrap_or("")), esc(a["fallback"].as_str().unwrap_or("")), esc(dn), esc(an), result_cell(r)));
         }
         body.push_str(&format!(r#"<tr><form method="post" action="/agents/save"><input type="hidden" name="i" value="{i}"><input type="hidden" name="j" value="new">
-<td><input name="name" placeholder="名称" size="8"></td><td><input name="command" placeholder="启动命令" size="22"></td><td><select name="kind">{}</select></td><td><button>添加</button></td><td></td></form></tr></table></div>"#,
+<td><input name="name" placeholder="名称" size="8"></td><td><input name="command" placeholder="启动命令" size="22"></td><td><select name="kind">{}</select></td><td><input name="fallback" placeholder="如 cc1,cc2" size="14"></td><td><button>添加</button></td><td></td></form></tr></table></div>"#,
             Kind::ALL.iter().map(|k| format!("<option value=\"{}\">{}</option>", k.name(), k.label())).collect::<String>()));
     }
     body.push_str(r#"<h2>添加设备</h2><div class="card"><form method="post" action="/devices/save"><input type="hidden" name="i" value="new">
@@ -407,7 +408,9 @@ fn act(path: &str, f: std::collections::HashMap<String, String>) -> String {
         "/agents/save" => {
             let Some(i) = idx(&f, "i") else { return "/devices".into() };
             if c["devices"].get(i).is_none() || g("name").is_empty() || g("command").is_empty() { return "/devices".into(); }
-            let row = json!({"name": g("name"), "command": g("command"), "kind": Kind::parse(&g("kind")).unwrap_or(Kind::Claude).name()});
+            let mut row = json!({"name": g("name"), "command": g("command"), "kind": Kind::parse(&g("kind")).unwrap_or(Kind::Claude).name()});
+            let fb: Vec<String> = g("fallback").split([',', '，', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect();
+            if !fb.is_empty() { row["fallback"] = json!(fb.join(",")); }
             if !c["devices"][i]["agents"].is_array() { c["devices"][i]["agents"] = json!([]); }
             let l = c["devices"][i]["agents"].as_array_mut().unwrap();
             match idx(&f, "j") { Some(j) if j < l.len() => l[j] = row, Some(_) => {}, None => l.push(row) }

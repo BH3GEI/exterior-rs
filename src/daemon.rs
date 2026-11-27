@@ -18,7 +18,59 @@ pub struct Session {
     pub pending: bool,
     pub deleted: bool,
     pub active: Instant,
+    /// the running (or last) turn was started by the user himself, not by a relay, watch batch or schedule
+    pub user: bool,
 }
+
+/// Who a message to a topic comes from. Queued: taken from the topic's queue (or exterior carrying on a turn):
+/// it goes to the agent now, as the user's turn or not.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Src { User, Other, Queued(bool) }
+
+impl Src {
+    fn user(self) -> bool { matches!(self, Src::User | Src::Queued(true)) }
+}
+
+/// The topic's queue (note "queue"): messages waiting for the running turn to end. The user's go before the
+/// others (relays, watch batches, schedules), each kind in order of arrival.
+fn queue_get(chat: &str) -> Vec<(String, bool)> {
+    store::note(chat)["queue"].as_array().into_iter().flatten().filter_map(|e| Some((e["t"].as_str()?.to_string(), e["u"] == true))).collect()
+}
+fn queue_set(chat: &str, q: &[(String, bool)]) {
+    store::note_set(chat, "queue", if q.is_empty() { Value::Null } else { json!(q.iter().map(|(t, u)| json!({"t": t, "u": u})).collect::<Vec<_>>()) });
+}
+fn queue_add(chat: &str, msg: &str, user: bool) {
+    let mut q = queue_get(chat);
+    let at = if user { q.iter().position(|e| !e.1).unwrap_or(q.len()) } else { q.len() };
+    q.insert(at, (msg.to_string(), user));
+    queue_set(chat, &q);
+}
+fn queue_pop(chat: &str) -> Option<(String, bool)> {
+    let mut q = queue_get(chat);
+    if q.is_empty() { return None; }
+    let e = q.remove(0);
+    queue_set(chat, &q);
+    Some(e)
+}
+
+/// The running turn is over: the next queued message goes to the agent (in its own thread: handle may wait for a
+/// device).
+fn dispatch_next(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str) {
+    if sessions.lock().unwrap().get(chat).is_none_or(|s| s.pending || s.deleted) { return; }
+    let Some((msg, user)) = queue_pop(chat) else { return };
+    let (sessions, own, tx, chat) = (sessions.clone(), own.clone(), tx.clone(), chat.to_string());
+    std::thread::spawn(move || handle(&sessions, &own, &tx, &chat, &msg, Src::Queued(user)));
+}
+
+/// How long a background turn the user cut short has to stop before his message goes to it anyway.
+const PREEMPT_WAIT: Duration = Duration::from_secs(20);
+/// Relayed messages handed to their topics, in order per topic.
+static RELAY_IN: Mutex<Option<Inbound>> = Mutex::new(None);
+/// The Telegram copies of relayed messages, in order per topic.
+static RELAY_COPIES: Mutex<Option<Lanes>> = Mutex::new(None);
+
+/// exterior's own and its event channel, for what reaches a topic from inside exterior (a relay).
+static CORE: Mutex<Option<(Own, Sender<Ev>)>> = Mutex::new(None);
 
 /// Telegram's limit on a button's data.
 const BUTTON_DATA_MAX: usize = 64;
@@ -119,6 +171,24 @@ impl Lanes {
         });
         // the thread never ends while its sender is here, so this cannot fail
         let _ = tx.send((n, Box::new(job)));
+    }
+}
+
+/// Each topic's incoming messages, taken in order in the topic's own thread (see watcher).
+#[derive(Default)]
+struct Inbound(HashMap<String, Sender<Job>>);
+
+impl Inbound {
+    fn push(&mut self, tid: &str, job: impl FnOnce() + Send + 'static) {
+        let tx = self.0.entry(tid.to_string()).or_insert_with(|| {
+            let (tx, rx) = channel::<Job>();
+            let t = tid.to_string();
+            std::thread::spawn(move || for job in rx {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() { store::log(&format!("taking a message in {t} panicked")); }
+            });
+            tx
+        });
+        let _ = tx.send(Box::new(job));
     }
 }
 
@@ -263,6 +333,18 @@ fn send_file(own: &Own, sessions: &Sessions, chat: &str, dev: &str, dir: &str, a
     if let Some(i) = v["id"].as_u64() { own.lock().unwrap().insert(i); }
     store::log(&format!("file to {chat}: {path}"));
     Ok(())
+}
+
+/// A message's place in the Telegram queue (see brief::Queue): what the user waits for first. user: the turn it
+/// belongs to was started by the user; a folded step (`<details>`) goes one level lower than words.
+fn prio(user: bool, msg: &str) -> u8 {
+    match (user, msg.starts_with("<details>")) { (true, false) => 0, (true, true) | (false, false) => 1, (false, true) => 2 }
+}
+
+/// deliver at the message's priority.
+fn deliver_p(own: &Own, sessions: &Sessions, chat: &str, msg: &str, user: bool) -> Option<u64> {
+    let p = prio(user, msg);
+    brief::with_priority(move || p, || deliver(own, sessions, chat, msg))
 }
 
 /// Something the agent said, with the files it pointed to (`![说明](路径)`) sent in their places.
@@ -471,7 +553,7 @@ fn watcher(sessions: Sessions, own: Own, tx: Sender<Ev>) {
     let mut last = store::state("watch_after").as_u64().filter(|l| *l > 0).or_else(latest).unwrap_or(0);
     let deliver = |tid: &str, lines: &[(String, String)]| {
         store::log(&format!("watch -> {tid}: {} messages", lines.len()));
-        handle(&sessions, &own, &tx, tid, &watch_batch(lines));
+        handle(&sessions, &own, &tx, tid, &watch_batch(lines), Src::Other);
     };
     loop {
         // --flush: at once
@@ -656,6 +738,24 @@ pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
             (p, _, _) => pieces.push(p),
         }
     }
+    // to one of exterior's topics, text only: handed to its agent here and now; the copy in Telegram (for the
+    // user to see) follows at the lowest priority, marked as exterior's own so it is not taken in a second time
+    let to_topic = sessions.lock().unwrap().get(&target).filter(|t| !t.deleted).map(|t| t.name.clone());
+    if let (Some(to_name), false) = (&to_topic, pieces.iter().any(|p| matches!(p, text::Piece::File { .. }))) {
+        let (own, tx) = CORE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+        let all: String = pieces.iter().map(|p| match p { text::Piece::Text(t) => t.as_str(), _ => "" }).collect();
+        store::append("messages.jsonl", &json!({"time": store::now(), "from": name, "to": to_name, "text": body.trim().chars().take(500).collect::<String>()}));
+        {
+            let (sessions, own, tx, t, all) = (sessions.clone(), own.clone(), tx.clone(), target.clone(), all.clone());
+            RELAY_IN.lock().unwrap().get_or_insert_with(Inbound::default).push(&target, move || handle(&sessions, &own, &tx, &t, &all, Src::Other));
+        }
+        let (s2, o2, t2) = (sessions.clone(), own.clone(), target.clone());
+        RELAY_COPIES.lock().unwrap().get_or_insert_with(Lanes::default).push(&target, move || brief::with_priority(|| 2, || {
+            for part in text::pack(vec![all]) { send(&o2, &s2, &t2, &part); }
+        }));
+        store::log(&format!("relay {name} -> {to} (in process)"));
+        return Ok(text::relayed(to));
+    }
     let mut failed: Vec<String> = vec![];
     for p in pieces {
         match p {
@@ -736,7 +836,7 @@ fn refresh(sessions: &Sessions) {
                 if store::note(&chat)["agent"].is_null() {
                     if let Some(first) = store::device(&dev).and_then(|d| d["agents"][0]["name"].as_str().map(String::from)) { store::note_set(&chat, "agent", json!(first)); }
                 }
-                ss.insert(chat.clone(), Session { tid: chat, name, dev, dir, agent: None, gen: 0, pending: false, deleted: false, active: Instant::now() });
+                ss.insert(chat.clone(), Session { tid: chat, name, dev, dir, agent: None, gen: 0, pending: false, deleted: false, active: Instant::now(), user: false });
             }
         }
     }
@@ -861,36 +961,38 @@ static RETRY_TXT: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 fn status_line(lanes: &mut Lanes, own: &Own, sessions: &Sessions, tid: &str, t: &str, last: bool) {
     if !t.is_empty() { RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), t.to_string()); }
     let (own, sessions, tid) = (own.clone(), sessions.clone(), tid.to_string());
-    lanes.push(&tid.clone(), move || {
+    lanes.push(&tid.clone(), move || brief::with_priority(|| 2, || {
         // what is current when this runs: updates that piled up go out as one
         let now = RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).get(&tid).cloned();
         if let Some(now) = now.filter(|t| !t.is_empty()) {
             let n = store::note(&tid);
             // a long outage changes the count every second: the shared Telegram queue gets an edit at most every
             // RETRY_EDIT; the first notice and the last word always go out
-            let recent = n["retry_at"].as_u64().is_some_and(|t| store::now().saturating_sub(t) < RETRY_EDIT) && n["retry_msg"].is_u64();
-            if n["retry_shown"].as_str() != Some(now.as_str()) && (last || !recent) {
-                store::note_set(&tid, "retry_at", json!(store::now()));
+            let recent = n["status_at"].as_u64().is_some_and(|t| store::now().saturating_sub(t) < RETRY_EDIT) && n["status_msg"].is_u64();
+            if n["status_shown"].as_str() != Some(now.as_str()) && (last || !recent) {
+                store::note_set(&tid, "status_at", json!(store::now()));
                 let body = text::sys_warn(&now);
-                let edited = n["retry_msg"].as_u64().is_some_and(|id| brief::tg_post("/api/edit", json!({"chat": tid, "id": id, "text": body}), true).is_ok());
-                if !edited { if let Some(id) = send(&own, &sessions, &tid, &body) { store::note_set(&tid, "retry_msg", json!(id)); } }
-                store::note_set(&tid, "retry_shown", json!(now));
+                let edited = n["status_msg"].as_u64().is_some_and(|id| brief::tg_post("/api/edit", json!({"chat": tid, "id": id, "text": body}), true).is_ok());
+                if !edited { if let Some(id) = send(&own, &sessions, &tid, &body) { store::note_set(&tid, "status_msg", json!(id)); } }
+                store::note_set(&tid, "status_shown", json!(now));
             }
         }
         if last {
             RETRY_TXT.lock().unwrap().get_or_insert_with(HashMap::new).remove(&tid);
-            store::note_set(&tid, "retry_msg", Value::Null);
-            store::note_set(&tid, "retry_shown", Value::Null);
-            store::note_set(&tid, "retry_at", Value::Null);
+            store::note_set(&tid, "status_msg", Value::Null);
+            store::note_set(&tid, "status_shown", Value::Null);
+            store::note_set(&tid, "status_at", Value::Null);
         }
-    });
+    }));
 }
 
 fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
     /// buf: text still coming in; last: when the last piece came; said: paragraphs waiting to go out, since when
     /// held: finished turns' words waiting for the topic's earlier messages to go out; they go before `said`
-    struct Out { gen: u64, buf: String, last: Instant, said: Vec<String>, since: Option<Instant>, spoke: bool, held: Vec<String> }
-    let fresh = |gen| Out { gen, buf: String::new(), last: Instant::now(), said: Vec::new(), since: None, spoke: false, held: Vec::new() };
+    /// quiet: the steps of a turn exterior started to carry on after a network error, kept until it is known
+    /// whether it got anywhere (dropped if it failed too); worked: the turn has said something or used a tool
+    struct Out { gen: u64, buf: String, last: Instant, said: Vec<String>, since: Option<Instant>, spoke: bool, held: Vec<String>, quiet: Vec<String>, worked: bool }
+    let fresh = |gen| Out { gen, buf: String::new(), last: Instant::now(), said: Vec::new(), since: None, spoke: false, held: Vec::new(), quiet: Vec::new(), worked: false };
     // a new agent (gen) drops what the old one was still saying, but not a finished turn's words waiting to go out
     let renew = |o: &mut Out, gen: u64| if gen > o.gen {
         let (held, since) = (std::mem::take(&mut o.held), o.since);
@@ -923,12 +1025,16 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
             Ev::Text { tid, gen, delta } => {
                 let o = outs.entry(tid).or_insert_with(|| fresh(gen));
                 renew(o, gen);
-                if gen == o.gen { o.buf.push_str(&delta); o.last = Instant::now(); }
+                if gen == o.gen { if !delta.trim().is_empty() { o.worked = true; } o.buf.push_str(&delta); o.last = Instant::now(); }
             }
             Ev::Retry { tid, gen, text: t } => {
                 if current(&tid, gen) { status_line(&mut lanes, &own, &sessions, &tid, &t, false); }
             }
             Ev::Done { tid, gen, text: answer, stopped, error } => {
+                // a turn that ended for lack of quota (pi, agy, codex say so only in their error) counts as exhausted
+                if let Some(e) = error.as_deref().filter(|e| agents::quota_error(e) && current(&tid, gen) && store::note(&tid)["exhausted"].is_null()) {
+                    store::note_set(&tid, "exhausted", json!(agents::clip(e)));
+                }
                 // cut off by the network or the service: carried on every second until a turn ends properly
                 let net = error.clone().filter(|e| !stopped && agents::transient(e) && current(&tid, gen) && store::note(&tid)["exhausted"].is_null());
                 let error = if net.is_some() { None } else { error };
@@ -938,6 +1044,10 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                     Some(old) => { let mut f = fresh(gen); if !old.held.is_empty() { f.held = old.held; f.since = old.since; } f }
                     None => fresh(gen),
                 };
+                // the steps of a carried-on turn: shown if it got anywhere, dropped if it failed again
+                let quiet = std::mem::take(&mut o.quiet);
+                if net.is_none() && !quiet.is_empty() { let mut q = quiet; q.append(&mut o.said); o.said = q; }
+                let worked = o.worked || o.spoke;
                 let streamed = !o.buf.trim().is_empty() || !o.said.is_empty();
                 // claude's answer to a bare /model ("Usage: /model <name>. Available: …"): buttons to pick one
                 let model_choice = answer.as_deref().and_then(text::claude_model_usage);
@@ -960,7 +1070,8 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                         // /exterior_stop, a message from the user, the topic closed: no more
                         let go = store::note(&t)["net_retry"].as_u64() == Some(n)
                             && sessions.lock().unwrap().get(&t).is_some_and(|s| !s.deleted && !s.pending);
-                        if go { handle(&sessions, &own, &tx, &t, text::NET_CONTINUE); }
+                        let user = sessions.lock().unwrap().get(&t).is_some_and(|s| s.user);
+                        if go { handle(&sessions, &own, &tx, &t, text::NET_CONTINUE, Src::Queued(user)); }
                     });
                 } else {
                     if tries > 0 {
@@ -969,7 +1080,7 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                     }
                     // the lock is let go before status_line takes it again
                     let shown = RETRY_TXT.lock().unwrap().as_ref().and_then(|m| m.get(&tid).cloned());
-                    if store::note(&tid)["retry_msg"].is_u64() || shown.is_some() {
+                    if store::note(&tid)["status_msg"].is_u64() || shown.is_some() {
                         status_line(&mut lanes, &own, &sessions, &tid, &shown.unwrap_or_default(), true);
                     }
                 }
@@ -988,8 +1099,9 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                 } else {
                     let msgs = take(&mut o);
                     // handed over before the turn is marked over, so the topic counts as running until they are sent
+                    let user = sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
                     let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
-                    lanes.push(&tid, move || for m in &msgs { if deliver(&own, &sessions, &t, m).is_none() { store::log(&format!("answer for {t} could not be delivered")); } });
+                    lanes.push(&tid, move || for m in &msgs { if deliver_p(&own, &sessions, &t, m, user).is_none() { store::log(&format!("answer for {t} could not be delivered")); } });
                 }
                 if let Some(listed) = model_choice {
                     let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
@@ -1013,18 +1125,21 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                 if !body.trim().is_empty() && error.is_none() { store::note_set(&tid, "last_answer", json!(body)); }
                 if current(&tid, gen) {
                     let n = store::note(&tid);
-                    if let Some(why) = n["exhausted"].as_str() {
-                        // out of quota: offer the other accounts; the message is kept and re-sent after the switch
-                        store::note_set(&tid, "retry_msg", n["turn_msg"].clone());
+                    let exhausted = n["exhausted"].as_str().map(String::from);
+                    if let Some(why) = &exhausted {
+                        // out of quota: on to the next account or agent of the fallback list, by itself; when none is
+                        // left, offer the accounts by hand. The message is kept and re-sent after the switch: whole
+                        // if the turn had not got anywhere, else as "carry on"
+                        let resend = if worked { text::NET_CONTINUE.to_string() } else { n["turn_msg"].as_str().unwrap_or("").to_string() };
+                        store::note_set(&tid, "retry_msg", json!(resend));
                         store::note_set(&tid, "exhausted", Value::Null);
                         let acct = n["resolved"].as_str().or(n["agent"].as_str()).unwrap_or("").to_string();
-                        // after the answer: in the topic's own line
-                        let (own, sessions, t, why) = (own.clone(), sessions.clone(), tid.clone(), why.to_string());
-                        lanes.push(&tid, move || {
-                            let dev = store::note(&t)["device"].as_str().and_then(store::device);
-                            let b = dev.and_then(|d| account_buttons(&d, &acct).ok()).map(|(_, b)| b);
-                            send_with(&own, &sessions, &t, &text::sys_warn(&text::exhausted(&acct, &why)), b);
-                        });
+                        let user = sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
+                        let (own, sessions, tx, t, why) = (own.clone(), sessions.clone(), tx.clone(), tid.clone(), why.to_string());
+                        // after the answer: its own thread (reading the usage may take a moment), then the topic's line
+                        std::thread::spawn(move || rotate(&sessions, &own, &tx, &t, &acct, &why, user));
+                    } else if error.is_none() && !stopped {
+                        store::note_set(&tid, "fb_tried", Value::Null);
                     }
                     set_status(&tid, if error.is_some() { st::ERROR } else { st::IDLE });
                     store::note_set(&tid, "turn_end", json!(store::now()));
@@ -1032,6 +1147,8 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                     store::note_set(&tid, "from", Value::Null);
                     turn_pop(&tid);
                     store::note_set(&tid, "turn_resent", Value::Null);
+                    // what waited for this turn goes next (not while it is carried on or moved to another account)
+                    if net.is_none() && exhausted.is_none() { dispatch_next(&sessions, &own, &tx, &tid); }
                 }
                 hurry(&tid);
             }
@@ -1048,9 +1165,12 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
             }
             Ev::Step { tid, gen, title, body } => {
                 if current(&tid, gen) {
+                    let carrying = store::note(&tid)["net_retry"].as_u64().unwrap_or(0) > 0;
                     let o = outs.entry(tid).or_insert_with(|| fresh(gen));
                     renew(o, gen);
-                    settle(o); o.said.extend(text::step(&title, &body)); o.since.get_or_insert(Instant::now());
+                    if !title.starts_with("ℹ️") { o.worked = true; }
+                    if carrying { o.quiet.extend(text::step(&title, &body)); }
+                    else { settle(o); o.said.extend(text::step(&title, &body)); o.since.get_or_insert(Instant::now()); }
                 }
             }
             Ev::Exhausted { tid, gen, why } => {
@@ -1078,8 +1198,9 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                     settle(&mut o);
                     if !o.said.is_empty() {
                         o.said.push(text::sys_warn(text::CUT_SUFFIX));
+                        let user = sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
                         let (own, sessions, t, msgs) = (own.clone(), sessions.clone(), tid.clone(), take(&mut o));
-                        lanes.push(&tid, move || for b in msgs { deliver(&own, &sessions, &t, &b); });
+                        lanes.push(&tid, move || for b in msgs { deliver_p(&own, &sessions, &t, &b, user); });
                     }
                 }
                 let warn = {
@@ -1112,6 +1233,7 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                         lanes.push(&tid, move || { send(&own, &sessions, &t, &says); });
                     } else if store::note(&tid)["status"] != st::DELETED {
                         set_status(&tid, st::STOPPED);
+                        dispatch_next(&sessions, &own, &tx, &tid);
                     }
                 }
                 hurry(&tid);
@@ -1121,7 +1243,7 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
         // then one message for each topic whose words have waited merge_s and whose sender is free, longest waiting
         // first. Under load each topic's text simply grows while its last message waits for its turn, so the total
         // stays within the queue's rate however much the agents say. While the queue is busy, a topic whose turn is
-        // still running waits busy_merge_s: fewer, bigger messages, so the slots go to answers the user waits for.
+        // still running and not started by the user keeps all it says until it ends (see window).
         let pause = Duration::from_millis(params::num("pause_ms"));
         let merge = window(&sessions);
         for o in outs.values_mut() { if !o.buf.is_empty() && o.last.elapsed() > pause { settle(o); } }
@@ -1140,8 +1262,9 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                 o.since = Instant::now().checked_sub(merge(&tid)).or(o.since);
             }
             let sessions_ref = &sessions;
+            let user = sessions.lock().unwrap().get(&tid).is_some_and(|s| s.user);
             let (own, sessions, t) = (own.clone(), sessions.clone(), tid.clone());
-            lanes.push(&tid, move || { deliver(&own, &sessions, &t, &first); });
+            lanes.push(&tid, move || { deliver_p(&own, &sessions, &t, &first, user); });
             // a finished turn's words: the user is waiting for them
             if !sessions_ref.lock().unwrap().get(&tid).is_some_and(|s| s.pending) { hurry(&tid); }
         }
@@ -1152,12 +1275,15 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
 }
 
 /// How long each topic's paragraphs are gathered into one message right now (see output).
+/// While the queue is busy, a background turn (not started by the user) that is still running keeps all it says
+/// until it ends, and then goes out as few messages: the slots go to what the user waits for.
 fn window(sessions: &Sessions) -> impl Fn(&str) -> Duration {
     let (merge, busy) = (params::secs("merge_s"), brief::busy());
-    let long = params::secs("busy_merge_s").max(merge);
-    let running: HashSet<String> = if busy { sessions.lock().unwrap().values().filter(|s| s.pending).map(|s| s.tid.clone()).collect() } else { HashSet::new() };
-    move |tid: &str| if running.contains(tid) { long } else { merge }
+    let held: HashSet<String> = if busy { sessions.lock().unwrap().values().filter(|s| s.pending && !s.user).map(|s| s.tid.clone()).collect() } else { HashSet::new() };
+    move |tid: &str| if held.contains(tid) { HOLD_TURN } else { merge }
 }
+/// "Until the turn ends" (see window).
+const HOLD_TURN: Duration = Duration::from_secs(365 * 86400);
 
 pub fn start() {
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
@@ -1204,6 +1330,7 @@ fn run(sessions: Sessions) {
     }
     let own: Own = Arc::new(Mutex::new(HashSet::new()));
     let (tx, rx) = channel();
+    *CORE.lock().unwrap() = Some((own.clone(), tx.clone()));
     { let (s, o, t) = (sessions.clone(), own.clone(), tx.clone()); std::thread::spawn(move || output(rx, s, o, t)); }
     std::thread::spawn(|| for _ in 0..5 {
         match build_menu() {
@@ -1215,11 +1342,17 @@ fn run(sessions: Sessions) {
     refresh(&sessions);
     { let (s, o, t) = (sessions.clone(), own.clone(), tx.clone()); std::thread::spawn(move || watcher(s, o, t)); }
     std::thread::spawn(tg_refresher);
+    let resent: HashSet<String> = resend.iter().map(|(t, _)| t.clone()).collect();
     for (tid, msg) in resend {
         send(&own, &sessions, &tid, &text::sys(text::RESTART_RESEND));
         let line = if msg.starts_with('/') { msg } else { text::resent(&msg) };
-        handle(&sessions, &own, &tx, &tid, &line);
+        handle(&sessions, &own, &tx, &tid, &line, Src::Queued(store::note(&tid)["turn_user"] == true));
         store::note_set(&tid, "turn_resent", json!(true));
+    }
+    // messages that were waiting for a turn that a restart ended: the next goes now
+    for n in store::notes() {
+        let Some(t) = n["topic"].as_str() else { continue };
+        if n["queue"].is_array() && n["deleted"] != true && !resent.contains(t) { dispatch_next(&sessions, &own, &tx, t); }
     }
     let mut last = store::state("last_id").as_u64().unwrap_or(0);
     if last == 0 {
@@ -1227,6 +1360,7 @@ fn run(sessions: Sessions) {
         store::set_state("last_id", json!(last));
     }
     let mut refreshed = Instant::now();
+    let mut inbound = Inbound::default();
     loop {
         if refreshed.elapsed() > params::secs("refresh_s") {
             refresh(&sessions);
@@ -1259,7 +1393,7 @@ fn run(sessions: Sessions) {
             let chat = m["chat"].as_str().unwrap_or("").to_string();
             if !chat.starts_with(brief::TOPIC_PREFIX) { continue; }
             if !sessions.lock().unwrap().contains_key(&chat) { refresh(&sessions); refreshed = Instant::now(); }
-            let mut text = strip_bot_mention(m["text"].as_str().unwrap_or(""));
+            let text = strip_bot_mention(m["text"].as_str().unwrap_or(""));
             let from_user = brief::from_user(m);
             // asked before taking the sessions: it may wait for a send under way
             if !from_user && mine(&own, &chat, id) { continue; }
@@ -1279,14 +1413,18 @@ fn run(sessions: Sessions) {
             } else if let Some((who, body)) = relay_split(&text) {
                 store::append("messages.jsonl", &json!({"time": store::now(), "from": who.trim(), "to": to_name, "text": body.chars().take(500).collect::<String>()}));
             }
-            if from_user && m["media"]["url"].is_string() {
-                text = with_file(&sessions, &chat, id, &m["media"], &text);
-            }
             store::note_set(&chat, "turn_resent", Value::Null);
             store::note_set(&chat, "wait_msg", Value::Null);
             // someone talked: an idle compaction may happen again after this turn
             store::note_set(&chat, "idle_compact_wait", Value::Null);
-            handle(&sessions, &own, &tx, &chat, &text);
+            // each topic takes its messages in its own thread, in order: fetching an attachment, or a device that
+            // is slow to start an agent, holds up only that topic, never the whole group's mail
+            let media = (from_user && m["media"]["url"].is_string()).then(|| m["media"].clone());
+            let (s2, o2, t2, c2) = (sessions.clone(), own.clone(), tx.clone(), chat.clone());
+            inbound.push(&chat, move || {
+                let text = match media { Some(md) => with_file(&s2, &c2, id, &md, &text), None => text };
+                handle(&s2, &o2, &t2, &c2, &text, if from_user { Src::User } else { Src::Other });
+            });
         }
         store::set_state("last_id", json!(last));
     }
@@ -1330,11 +1468,96 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
     match retry {
         Some(m) => {
             send(own, sessions, chat, &text::sys(&text::account_switched_resend(to)));
-            let line = if m.starts_with('/') { m } else { text::resent(&m) };
-            handle(sessions, own, tx, chat, &line);
+            let line = if m.starts_with('/') || m == text::NET_CONTINUE || store::note(chat)["retry_raw"] == true { m } else { text::resent(&m) };
+            store::note_set(chat, "retry_raw", Value::Null);
+            handle(sessions, own, tx, chat, &line, Src::Queued(store::note(chat)["turn_user"] == true));
         }
         None => { send(own, sessions, chat, &text::sys(&text::account_switched(to))); }
     }
+}
+
+/// The topic's account or agent ran out of quota: on to the next one of its fallback list that has quota left
+/// (see pick_fallback). Claude to claude keeps the session (switch_account); to another kind of agent, the context
+/// is handed over as with /exterior_agent. None left: the warning, with the earliest reset and the accounts as
+/// buttons.
+fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &str, why: &str, user: bool) {
+    let n = store::note(chat);
+    let Some(dev) = n["device"].as_str().and_then(store::device) else { send(own, sessions, chat, &text::sys_warn(text::NO_DEVICE)); return };
+    let mut tried: Vec<String> = n["fb_tried"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    if !tried.iter().any(|t| t == acct) { tried.push(acct.to_string()); }
+    let list_of = n["resolved"].as_str().and_then(|r| store::agent(&dev, r)).filter(|r| r["fallback"].is_string())
+        .or_else(|| n["agent"].as_str().and_then(|a| store::agent(&dev, a)));
+    let list: Vec<String> = list_of.and_then(|r| r["fallback"].as_str().map(|f| f.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())).unwrap_or_default();
+    let usage = cc_usage(&dev);
+    match pick_fallback(&dev, &list, &tried, &usage, &store::state("quota"), store::now() as i64) {
+        Ok(to) => {
+            tried.push(to.clone());
+            store::note_set(chat, "fb_tried", json!(tried));
+            store::log(&format!("{chat}: {acct} out of quota, moving to {to}"));
+            let kind = |a: &str| store::agent(&dev, a).and_then(|r| Kind::parse(r["kind"].as_str().unwrap_or("")));
+            let cur_kind = kind(acct).or_else(|| n["agent"].as_str().and_then(kind));
+            if cur_kind == Some(Kind::Claude) && kind(&to) == Some(Kind::Claude) {
+                {
+                    let mut ss = sessions.lock().unwrap();
+                    if let Some(s) = ss.get_mut(chat) { if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); } s.agent = None; s.gen += 1; s.pending = false; }
+                }
+                set_status(chat, st::STOPPED);
+                send(own, sessions, chat, &text::sys_warn(&text::rotating(acct, why, &to)));
+                store::note_set(chat, "retry_raw", json!(true));
+                switch_account(sessions, own, tx, chat, Some(dev), acct, &to, n["session"].as_str().map(String::from));
+            } else {
+                store::note_set(chat, "retry_msg", Value::Null);
+                send(own, sessions, chat, &text::sys_warn(&text::rotating(acct, why, &to)));
+                handle(sessions, own, tx, chat, &format!("/{OWN}agent {to}"), Src::Queued(user));
+            }
+        }
+        Err(soonest) => {
+            let b = account_buttons(&dev, acct).ok().map(|(_, b)| b);
+            send_with(own, sessions, chat, &text::sys_warn(&text::exhausted_all(acct, why, soonest.map(|t| t - store::now() as i64))), b);
+            // the user picks by hand (or waits): what waited for this turn goes on meanwhile
+            dispatch_next(sessions, own, tx, chat);
+        }
+    }
+}
+
+/// The claude accounts' usage cache (cc_usage): "cc3" → (5h %, 7d %, state, 5h reset, 7d reset).
+fn cc_usage(dev: &Value) -> HashMap<String, (i64, i64, String, i64, i64)> {
+    let path = params::get("cc_usage");
+    let raw = if crate::host::is_local(dev) { crate::host::read_local(&path) } else { crate::host::run(dev, &format!("cat {path}"), 20) }.unwrap_or_default();
+    raw.lines().filter(|l| !l.starts_with('#')).filter_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 4 { return None; }
+        let num = |i: usize| f.get(i).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        Some((format!("cc{}", f[0]), (num(1), num(2), f[3].to_string(), num(5), num(6))))
+    }).collect()
+}
+
+/// The first of `list` that is there and has quota: not tried in this turn already, not refused by its own report
+/// (quota windows) or the usage cache until a reset still to come, not disabled. Among claude accounts with usage
+/// known, one under 80 % of its 5-hour window whose 7-day window resets first is taken first. None: the earliest
+/// reset of those that are full, if known.
+fn pick_fallback(dev: &Value, list: &[String], tried: &[String], usage: &HashMap<String, (i64, i64, String, i64, i64)>, quota: &Value, now: i64) -> Result<String, Option<i64>> {
+    let mut soonest: Option<i64> = None;
+    let mut note = |t: i64| if t > now { soonest = Some(soonest.map_or(t, |s| s.min(t))); };
+    let mut best: Option<((u8, i64, usize), String)> = None;
+    for (i, name) in list.iter().enumerate() {
+        if tried.contains(name) || store::agent(dev, name).is_none() { continue; }
+        let refused: Vec<i64> = quota[name]["windows"].as_array().into_iter().flatten()
+            .filter(|w| w["status"] == "rejected").map(|w| w["resets"].as_i64().unwrap_or(i64::MAX)).filter(|r| *r > now).collect();
+        if let Some(r) = refused.iter().min() { note(*r); continue; }
+        let key = match usage.get(name) {
+            Some((_, _, st, _, _)) if st != "ok" => continue,
+            Some((h, w, _, r5, r7)) => {
+                let (h, w) = (if *r5 > 0 && *r5 <= now { 0 } else { *h }, if *r7 > 0 && *r7 <= now { 0 } else { *w });
+                if h >= 100 { note(*r5); continue; }
+                if w >= 100 { note(*r7); continue; }
+                (if h < 80 { 0 } else { 1 }, if *r7 > now { *r7 } else { i64::MAX }, i)
+            }
+            None => (2, 0, i),
+        };
+        if best.as_ref().is_none_or(|(k, _)| key < *k) { best = Some((key, name.clone())); }
+    }
+    best.map(|(_, n)| n).ok_or(soonest)
 }
 
 /// The 定时消息 setting: "HH:MM|话题名|内容 || …". Each fires once a day, at or up to SCHEDULE_LATE minutes after
@@ -1443,7 +1666,7 @@ fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
         send(own, sessions, &tid, &text::sys(&text::scheduled(&content)));
         // a scheduled turn is a turn like any other: an idle compaction may follow it (dream has no other)
         store::note_set(&tid, "idle_compact_wait", Value::Null);
-        handle(sessions, own, tx, &tid, &format!("{} {} {content}", text::SCHEDULE_FROM, params::get("relay_mark")));
+        handle(sessions, own, tx, &tid, &format!("{} {} {content}", text::SCHEDULE_FROM, params::get("relay_mark")), Src::Other);
     }
 }
 
@@ -1486,7 +1709,7 @@ fn stuck_check(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     for (g, name, why) in warn {
         store::log(&format!("stuck: {name}"));
         send(own, sessions, &g, &text::sys_warn(&why));
-        handle(sessions, own, tx, &g, &format!("exterior {} {why}", params::get("relay_mark")));
+        handle(sessions, own, tx, &g, &format!("exterior {} {why}", params::get("relay_mark")), Src::Other);
     }
 }
 
@@ -1515,7 +1738,7 @@ fn idle_compact(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
         store::note_set(&tid, "idle_compact_wait", json!(true));
         store::log(&format!("{tid}: idle {min} min, context {ctx} tokens: /compact"));
         send(own, sessions, &tid, &text::sys(&text::idle_compact(min, ctx)));
-        handle(sessions, own, tx, &tid, "/compact");
+        handle(sessions, own, tx, &tid, "/compact", Src::Other);
     }
 }
 
@@ -1548,7 +1771,7 @@ fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
             store::log(&format!("{}: device back, resending", n["name"]));
             send(&own, &sessions, &tid, &text::sys(text::DEVICE_BACK));
             let line = if msg.starts_with('/') { msg } else { text::resent(&msg) };
-            handle(&sessions, &own, &tx, &tid, &line);
+            handle(&sessions, &own, &tx, &tid, &line, Src::Queued(store::note(&tid)["turn_user"] == true));
             store::note_set(&tid, "turn_resent", json!(true));
         }
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1592,7 +1815,9 @@ fn agent_names(dev: &str) -> Vec<String> {
     store::device(dev).map(|d| d["agents"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
-fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str) {
+fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str, src: Src) {
+    let mut src = src;
+    let mut plain = false;
     let mut reply: Option<String> = None;
     let mut reply_buttons: Option<Value> = None;
     let mut reply_raw = false;
@@ -1740,8 +1965,48 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
             say = Some(format!("/{orig}{}{arg}", if arg.is_empty() { "" } else { " " }));
         } else {
             say = Some(msg.to_string());
+            plain = true;
         }
         if let Some((p, _)) = &transfer { say = Some(p.clone()); }
+        // an ordinary message (not a command): the user's go first. While a turn runs, the others wait in the queue;
+        // the user's own follow his running turn as before, or cut a background turn short: that turn's messages
+        // go back to the queue, right after his
+        if plain && !matches!(src, Src::Queued(_)) {
+            let user = src.user();
+            if s.pending && s.agent.is_some() {
+                if user && !s.user {
+                    let cut: Vec<String> = store::note(chat)["turn_msgs"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)).collect();
+                    store::note_set(chat, "turn_msgs", Value::Null);
+                    store::note_set(chat, "turn_msg", Value::Null);
+                    let mut q = queue_get(chat);
+                    let at = q.iter().position(|e| !e.1).unwrap_or(q.len());
+                    q.insert(at, (msg.to_string(), true));
+                    for (i, m) in cut.iter().enumerate() { q.insert(at + 1 + i, (text::resumed_after_user(m), false)); }
+                    queue_set(chat, &q);
+                    store::log(&format!("{}: the user cuts a background turn short", s.name));
+                    if let Some(a) = s.agent.as_mut() { a.stop(); }
+                    say = None;
+                    // an agent that does not stop: his message goes to it all the same, as before
+                    let (sessions, own, tx, chat, m, gen) = (sessions.clone(), own.clone(), tx.clone(), chat.to_string(), msg.to_string(), s.gen);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(PREEMPT_WAIT);
+                        let stuck = sessions.lock().unwrap().get(&chat).is_some_and(|s| s.pending && s.gen == gen);
+                        if stuck && queue_get(&chat).first().is_some_and(|e| e.0 == m && e.1) {
+                            queue_pop(&chat);
+                            store::log(&format!("{chat}: the background turn did not stop; the user's message goes to it as it runs"));
+                            handle(&sessions, &own, &tx, &chat, &m, Src::Queued(true));
+                        }
+                    });
+                } else if !user || !s.user {
+                    queue_add(chat, msg, user);
+                    say = None;
+                }
+            } else if !queue_get(chat).is_empty() {
+                // idle with messages waiting (a turn just ended): this one takes its place among them
+                queue_add(chat, msg, user);
+                say = queue_pop(chat).map(|(m, u)| { src = Src::Queued(u); m });
+            }
+        }
         if let Some(line) = say {
             if s.agent.is_none() {
                 if let Err(e) = start_agent(s, tx) {
@@ -1750,13 +2015,15 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                 }
             }
             if let Some(a) = s.agent.as_mut() {
+                // a new turn takes who started it; a message joining the running one keeps it
+                if !s.pending { s.user = src.user(); store::note_set(chat, "turn_user", json!(s.user)); }
                 s.pending = true;
                 if let Err(e) = a.say(&line) { s.pending = false; reply = Some(text::say_failed(&e)); }
                 else if transfer.is_some() { set_status(chat, st::MOVING); }
                 else {
                     // the agent may already have been running: the turn starts now either way
                     set_status(chat, st::RUNNING);
-                    turn_push(chat, msg);
+                    turn_push(chat, if plain { &line } else { msg });
                 }
             }
         }
@@ -2153,7 +2420,7 @@ mod lane_tests {
         let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
         for (t, pending) in ts {
             sessions.lock().unwrap().insert(t.to_string(), Session { tid: t.to_string(), name: t.to_string(), dev: "here".into(), dir: dir.display().to_string(),
-                agent: None, gen: 1, pending: *pending, deleted: false, active: Instant::now() });
+                agent: None, gen: 1, pending: *pending, deleted: false, active: Instant::now(), user: false });
         }
         *LIVE.lock().unwrap() = Some(sessions.clone());
         let (tx, rx) = channel();
@@ -2309,7 +2576,7 @@ mod lane_tests {
         // one status message (the later notices edit it), and the error is not repeated as text
         assert_eq!(net.iter().filter(|m| !m.starts_with("edit ")).count(), 1, "{net:?}");
         assert!(!net.iter().any(|m| m.contains("API Error") && !m.contains("自动续")), "{net:?}");
-        assert!(store::note("tgbot:net")["retry_msg"].is_u64());
+        assert!(store::note("tgbot:net")["status_msg"].is_u64());
         let k = of(&got, "tgbot:net").len();
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(of(&got, "tgbot:net").len(), k);
@@ -2332,7 +2599,50 @@ mod lane_tests {
         assert!(!of(&got, "tgbot:other").is_empty());
         wait(&|| handed("tgbot:ok") == 0 && of(&got, "tgbot:ok").iter().any(|m| m == "好了"));
         assert!(of(&got, "tgbot:ok").iter().any(|m| m == "好了"), "{:?}", of(&got, "tgbot:ok"));
-        assert!(store::note("tgbot:ok")["retry_msg"].is_null());
+        assert!(store::note("tgbot:ok")["status_msg"].is_null());
+    }
+
+    #[test]
+    fn queue_and_fallback() {
+        let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir();
+        store::set_config(&json!({"devices": [{"name": "here", "host": "local", "agents": [
+            {"name": "cc1", "kind": "claude", "command": "cc1", "fallback": "cc2,cc3,cc4,cc5,cx0"},
+            {"name": "cc2", "kind": "claude", "command": "cc2"}, {"name": "cc3", "kind": "claude", "command": "cc3"},
+            {"name": "cc4", "kind": "claude", "command": "cc4"}, {"name": "cc5", "kind": "claude", "command": "cc5"},
+            {"name": "cx0", "kind": "codex", "command": "cx0"}]}]}));
+        let _ = dir;
+        // the queue: the user's before the others, each in order of arrival
+        queue_set("tgbot:q", &[]);
+        queue_add("tgbot:q", "b1", false); queue_add("tgbot:q", "u1", true); queue_add("tgbot:q", "b2", false); queue_add("tgbot:q", "u2", true);
+        let order: Vec<String> = std::iter::from_fn(|| queue_pop("tgbot:q").map(|e| e.0)).collect();
+        assert_eq!(order, vec!["u1", "u2", "b1", "b2"]);
+        assert!(store::note("tgbot:q")["queue"].is_null());
+        // the fallback: disabled, full and tried ones are skipped; under 80 % of 5h with the earliest 7d reset wins
+        let dev = store::device("here").unwrap();
+        let now = 1_000_000;
+        let list: Vec<String> = ["cc2", "cc3", "cc4", "cc5", "cx0"].iter().map(|x| x.to_string()).collect();
+        let mut u = HashMap::new();
+        u.insert("cc2".to_string(), (0, 0, "disabled".to_string(), 0, 0));
+        u.insert("cc3".to_string(), (90, 10, "ok".to_string(), now + 100, now + 500));
+        u.insert("cc4".to_string(), (10, 50, "ok".to_string(), now + 100, now + 900));
+        u.insert("cc5".to_string(), (10, 60, "ok".to_string(), now + 100, now + 800));
+        let none = json!({});
+        assert_eq!(pick_fallback(&dev, &list, &["cc1".into()], &u, &none, now), Ok("cc5".into()));
+        // cc5 refused until a reset still to come (its own report): the next
+        let q = json!({"cc5": {"windows": [{"name": "7d", "status": "rejected", "resets": now + 300}]}});
+        assert_eq!(pick_fallback(&dev, &list, &["cc1".into()], &u, &q, now), Ok("cc4".into()));
+        // a refusal whose reset has passed does not count
+        let old = json!({"cc5": {"windows": [{"name": "7d", "status": "rejected", "resets": now - 1}]}});
+        assert_eq!(pick_fallback(&dev, &list, &["cc1".into()], &u, &old, now), Ok("cc5".into()));
+        // claude accounts all tried: another kind of agent; and nothing left: the earliest reset
+        let tried: Vec<String> = ["cc1", "cc3", "cc4", "cc5"].iter().map(|x| x.to_string()).collect();
+        assert_eq!(pick_fallback(&dev, &list, &tried, &u, &none, now), Ok("cx0".into()));
+        u.insert("cc4".to_string(), (100, 50, "ok".to_string(), now + 100, now + 900));
+        let tried: Vec<String> = ["cc1", "cc3", "cc5", "cx0"].iter().map(|x| x.to_string()).collect();
+        assert_eq!(pick_fallback(&dev, &list, &tried, &u, &none, now), Err(Some(now + 100)));
+        // the priorities
+        assert_eq!((prio(true, "答"), prio(true, "<details>x"), prio(false, "答"), prio(false, "<details>x")), (0, 1, 1, 2));
     }
 
     #[test]
