@@ -1426,6 +1426,7 @@ fn run(sessions: Sessions) {
         if refreshed.elapsed() > params::secs("refresh_s") {
             refresh(&sessions);
             refreshed = Instant::now();
+            { let s = sessions.clone(); std::thread::spawn(move || ensure_pins(&s)); }
             retry_waiting(&sessions, &own, &tx);
             scheduled(&sessions, &own, &tx);
             idle_compact(&sessions, &own, &tx);
@@ -1902,6 +1903,22 @@ fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
         }
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });
+}
+
+/// Topics with a role (topic_roles: the coordinators, the recorder, and so on) are pinned like the global topic, so
+/// they stay at the top of the group. Only topics that exist are pinned (brief would create a missing one); each once
+/// per run, and again when one is renamed or newly given a role.
+fn ensure_pins(sessions: &Sessions) {
+    static DONE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let names: HashSet<String> = sessions.lock().unwrap().values().filter(|s| !s.deleted).map(|s| s.name.clone()).collect();
+    let want: Vec<String> = crate::prompt::roles().into_iter().map(|(t, _)| t).filter(|t| names.contains(t)).collect();
+    for name in want {
+        if DONE.lock().unwrap().get_or_insert_with(HashSet::new).contains(&name) { continue; }
+        match brief::post("/api/bots/user_topic", json!({"name": name, "pin": true})) {
+            Ok(_) => { store::log(&format!("pinned {name}")); DONE.lock().unwrap().get_or_insert_with(HashSet::new).insert(name); }
+            Err((c, v)) => store::log(&format!("pin {name} failed: {c} {v}")),
+        }
+    }
 }
 
 /// The global topic: created as the user (brief does it with his account, since only his topics are adopted

@@ -51,7 +51,7 @@ agent 的报错、重试、用量限制、模型切换等情况都会在话题�
 
 ## 启动说明与 knowledge
 
-exterior 不在程序中保存任何发给 agent 的文字。启动 agent 时，它从设备上的 knowledge 目录读取说明文件（默认 `knowledge/exterior-session.md`，「全局」话题另加 `exterior-global.md`），填入话题名、文件夹等信息后交给 agent。agent 在 knowledge 中查阅关于用户的信息，并把新学到的信息追加到 `knowledge/inbox.md`（按 `templates/exterior-session.md` 的说明）；每个回合结束后，exterior 提交并推送 knowledge 中的修改。
+exterior 不在程序中保存任何发给 agent 的文字。启动 agent 时，它从设备上的 knowledge 目录读取说明文件（默认 `knowledge/exterior-session.md`，有角色的话题另加 `exterior-<角色>.md`），填入话题名、文件夹等信息后交给 agent。agent 在 knowledge 中查阅关于用户的信息，并把新学到的信息追加到 `knowledge/inbox.md`（按 `templates/exterior-session.md` 的说明）；每个回合结束后，exterior 提交并推送 knowledge 中的修改。
 
 名为「全局」的话题由 exterior 在启动时通过 brief 以用户账号创建并置顶，用于一般性交流和询问各话题进展。
 
@@ -125,7 +125,11 @@ Windows 本机设备另装有 `exterior.ps1` 和 `exterior.cmd`，`exterior send
 
 ### 准备 knowledge
 
-在设备的根目录下准备 knowledge 目录，把本仓库 `templates/` 中的三个说明文件复制进去（`exterior-session.md`：每个话题启动时交给 agent 的说明；`exterior-global.md`：「全局」话题额外的说明；`exterior-test.md`：设备页「测试」按钮的问题）。按需修改，花括号中的占位符由 exterior 填入。knowledge 需要是一个 git 仓库，exterior 每个回合结束后提交并推送其中的修改。
+在设备的根目录下准备 knowledge 目录，把本仓库 `templates/` 中的说明文件复制进去（`exterior-session.md`：每个话题启动时交给 agent 的说明；`exterior-test.md`：设备页「测试」按钮的问题；`exterior-<角色>.md`：担任某个角色的话题额外的说明，见下）。按需修改，花括号中的占位符由 exterior 填入。
+
+角色：设置 `topic_roles` 写成「话题名=角色；…」，例如「主协调=global；收件=ab；复核=comes；书记=scriba；整理=dream」，该话题启动时在启动说明之后追加 `knowledge/exterior-<角色>.md`。`templates/` 里有这五个角色的通用模板：global（主协调，话题名同设置 `global_topic`）、ab（接收各话题回报、处理常规事务）、comes（只读复核）、scriba（记录群聊日记和卡片）、dream（每天整理 knowledge）。模板里用 `{global_topic}` 指主协调话题，用 `{topic:<角色>}` 指 topic_roles 中担任该角色的话题（如 `{topic:ab}`），所以改话题名只需改设置。有角色的话题和主协调话题都会自动置顶。
+
+exterior 只读取设备上 knowledge 里的文件，程序和 `templates/` 都不参与运行：knowledge 里的版本就是生效的版本。仓库模板保持通用；只适用于自己的内容（具体规矩、项目、时区、所用的模型等）直接写进 knowledge 里的同名文件。更新模板时，对照 knowledge 版手动合并。knowledge 需要是一个 git 仓库，exterior 每个回合结束后提交并推送其中的修改。
 
 设备密码和 brief 密钥在 exterior 中加密保存。所有可调参数（名称、路径、时限、启动参数等）都在「设置」页中，清空即恢复默认值。
 

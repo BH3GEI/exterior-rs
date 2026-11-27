@@ -37,6 +37,27 @@ fn role_in(spec: &str, name: &str, alias: &dyn Fn(&str) -> String) -> Option<Str
         .map(|(_, r)| r.trim().to_string()).filter(|r| !r.is_empty())
 }
 
+/// `{topic:<role>}`: the topic that has that role in topic_roles (the first, if several), so a template names the
+/// other coordinating topics without knowing what they are called; a role nobody has stays as the role's name.
+fn fill_roles(t: &str, roles: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find("{topic:") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 7..];
+        match after.find('}') {
+            Some(j) => {
+                let role = after[..j].trim();
+                out.push_str(roles.iter().find(|(_, r)| r == role).map(|(n, _)| n.as_str()).unwrap_or(role));
+                rest = &after[j + 1..];
+            }
+            None => { out.push_str(&rest[i..]); rest = ""; }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The roles in topic_roles, as (topic, role).
 pub fn roles() -> Vec<(String, String)> {
     params::get("topic_roles").split(['；', ';', '\n']).filter_map(|p| p.split_once('='))
@@ -78,7 +99,7 @@ pub fn session_text_as(dev: &Value, name: &str, tid: &str, dir: &str, role: Opti
                 ("{root}", root(dev)), ("{infra}", infra(dev)), ("{user}", params::get("user_name")), ("{mark}", params::get("relay_mark")),
                 ("{global_topic}", params::get("global_topic")), ("{resume_examples}", resume_examples(dev))];
     for (k, v) in vars { t = t.replace(k, &v); }
-    Ok(t + "\n")
+    Ok(fill_roles(&t, &roles()) + "\n")
 }
 
 /// Where `exterior send` lives on a device (put in front of the agents' PATH).
@@ -216,6 +237,13 @@ pub fn install(dev: &Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn role_placeholders() {
+        let roles = vec![("Polaris Aa".to_string(), "global".to_string()), ("Polaris Ab".to_string(), "ab".to_string())];
+        assert_eq!(super::fill_roles("交给「{topic:ab}」，复核「{topic:comes}」", &roles), "交给「Polaris Ab」，复核「comes」");
+        assert_eq!(super::fill_roles("{name} {topic:ab", &roles), "{name} {topic:ab");
+    }
+
     #[test]
     fn topic_roles() {
         let alias = |n: &str| if n == "全局" { "Polaris".to_string() } else { n.to_string() };
