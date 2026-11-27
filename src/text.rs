@@ -355,9 +355,10 @@ pub fn stuck_exited(name: &str, m: u64, why: &str) -> String {
     format!("话题「{name}」的 agent 在回合中途退出，{m} 分钟了还没续上{}。exterior 会在设备恢复后自动重发那条消息；一直不恢复的话需要人看一下。", if why.is_empty() { String::new() } else { format!("（{why}）") })
 }
 pub const SEND_STILL_RUNNING: &str = "这条请求还在处理中（exterior 已收到，不会重复发送），请不要再发一次";
-pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> <agent>";
+pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> <agent> | exterior topic model <话题名> <模型>";
 pub fn topic_busy(t: &str) -> String { format!("「{t}」正在执行回合，没有切换；等它这一轮结束后再试。") }
 pub fn topic_agent_set(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}，上下文正在转交。") }
+pub fn topic_model_set(t: &str, m: &str) -> String { format!("已在「{t}」执行 /model {m}，结果见该话题。") }
 pub fn topic_opened(name: &str, chat: &str, link: &str) -> String { format!("已开话题「{name}」：{chat} {link}（exterior 会接管并启动 agent；用 exterior send {name} <任务> 交代任务）") }
 pub fn topic_closed(name: &str, chat: &str) -> String { format!("已关闭话题「{name}」（{chat}）") }
 pub const DRAFT_USAGE: &str = "用法：exterior draft <会话ID或名字> <内容> | exterior draft list | exterior draft rm <草稿编号>";
