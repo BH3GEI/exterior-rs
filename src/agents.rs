@@ -31,7 +31,7 @@ pub const BUILTINS: &[(Kind, &str)] = &[
     (Kind::Codex, "usage"), (Kind::Codex, "review"), (Kind::Codex, "diff"), (Kind::Codex, "rename"), (Kind::Codex, "resume"),
     (Kind::Codex, "fork"), (Kind::Codex, "archive"), (Kind::Codex, "goal"), (Kind::Codex, "mcp"), (Kind::Codex, "apps"),
     (Kind::Codex, "plugins"), (Kind::Codex, "skills"), (Kind::Codex, "hooks"), (Kind::Codex, "copy"), (Kind::Codex, "logout"),
-    (Kind::Codex, "quit"), (Kind::Codex, "exit"), (Kind::Codex, "fast"),
+    (Kind::Codex, "quit"), (Kind::Codex, "exit"),
     (Kind::Agy, "model"), (Kind::Agy, "resume"),
 ];
 
@@ -49,103 +49,12 @@ pub fn builtin_desc(kind: Kind, name: &str) -> String {
             "mcp" => "list MCP tools; /mcp verbose or /mcp login <name> [--environment <id>]", "apps" => "manage apps",
             "plugins" => "browse plugins", "skills" => "use skills to improve how Codex performs specific tasks",
             "hooks" => "view and manage lifecycle hooks", "copy" => "copy the last response or part of it", "logout" => "log out of Codex",
-            "quit" | "exit" => "exit Codex", "fast" => "toggle Fast mode (service tier fast) for this topic: /fast on|off", _ => "",
+            "quit" | "exit" => "exit Codex", _ => "",
         };
         if !d.is_empty() { return d.to_string(); }
     }
     text::builtin_desc(name)
 }
-
-// ---- relay models for a claude account, for one session ----
-
-/// A relay model picked with /model in a claude topic, waiting for the process that will use it. Taken when that
-/// process starts, so a later start (a restart of the process or of exterior) is back to the agent's default.
-static TEMP_MODEL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-/// The topics whose claude runs on the relay now.
-static RELAY_LIVE: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-/// Each device's relay, as its ~/.claude/settings.json gives it: (address, key, the relay's models), read now and then.
-static RELAYS: Mutex<Option<HashMap<String, (String, String, Vec<Value>, u64)>>> = Mutex::new(None);
-
-pub fn set_temp_model(tid: &str, model: &str) { TEMP_MODEL.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), model.to_string()); }
-fn take_temp_model(tid: &str) -> Option<String> { TEMP_MODEL.lock().unwrap().as_mut()?.remove(tid) }
-fn relay_live(tid: &str, on: bool) {
-    let mut g = RELAY_LIVE.lock().unwrap();
-    let set = g.get_or_insert_with(Default::default);
-    if on { set.insert(tid.to_string()); } else { set.remove(tid); }
-}
-pub fn on_relay(tid: &str) -> bool { RELAY_LIVE.lock().unwrap().as_ref().is_some_and(|s| s.contains(tid)) }
-
-/// Read the device's relay (its claude settings' ANTHROPIC_BASE_URL and key) and the relay's model list; kept for
-/// later. Run off the main loop: it goes to the device and to the relay.
-pub fn refresh_relay(dev: &Value) {
-    let script = r#"S=$HOME/.claude/settings.json; U=$(jq -r '.env.ANTHROPIC_BASE_URL // empty' "$S" 2>/dev/null); K=$(jq -r '.env.ANTHROPIC_AUTH_TOKEN // .env.ANTHROPIC_API_KEY // empty' "$S" 2>/dev/null); [ -n "$U" ] || exit 0; printf '%s
-%s
-' "$U" "$K"; curl -s -m 20 "${U%/}/v1/models" -H "Authorization: Bearer $K" -H "x-api-key: $K" -H 'anthropic-version: 2023-06-01'"#;
-    let Ok(out) = crate::host::run(dev, script, 40) else { return };
-    let mut l = out.splitn(3, '\n');
-    let (Some(url), Some(key)) = (l.next().map(str::trim).filter(|u| !u.is_empty()), l.next().map(str::trim)) else { return };
-    let list: Value = serde_json::from_str(l.next().unwrap_or("").trim()).unwrap_or(Value::Null);
-    let models = list["data"].as_array().cloned().unwrap_or_default();
-    let name = dev["name"].as_str().unwrap_or("").to_string();
-    RELAYS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name, (url.to_string(), key.to_string(), models, crate::store::now()));
-}
-/// When the device's relay was last read (0: never).
-pub fn relay_read_at(dev: &Value) -> u64 { RELAYS.lock().unwrap().as_ref().and_then(|r| r.get(dev["name"].as_str().unwrap_or(""))).map_or(0, |r| r.3) }
-
-/// A model the device's relay serves rather than Anthropic: "provider/model", or a name in the relay's list (not a
-/// group of models such as auto, and not a claude-* name).
-pub fn is_relay_model(dev: &Value, model: &str) -> bool {
-    let g = RELAYS.lock().unwrap();
-    let Some((_, _, models, _)) = g.as_ref().and_then(|r| r.get(dev["name"].as_str().unwrap_or(""))) else { return false };
-    relay_model_in(models, model)
-}
-/// "provider/model" (not claude-*): a relay's model by its name alone.
-pub fn looks_relay(model: &str) -> bool { let m = model.trim(); m.contains('/') && !m.starts_with("claude-") }
-pub(crate) fn relay_model_in(models: &[Value], model: &str) -> bool {
-    let m = model.trim();
-    if m.is_empty() || m == "default" || m.starts_with("claude-") { return false; }
-    let entry = models.iter().find(|x| x["id"] == m);
-    if entry.is_some_and(|e| e["models"].is_array()) { return false; }
-    m.contains('/') || entry.is_some()
-}
-/// The relay model's context window as the relay's list gives it (context_length, context_window, limit.context).
-fn relay_window(models: &[Value], model: &str) -> Option<i64> {
-    let e = models.iter().find(|x| x["id"] == model)?;
-    e["context_length"].as_i64().or(e["context_window"].as_i64()).or(e["limit"]["context"].as_i64())
-}
-/// A small window (or none known): this many tokens, and only the basic tools, so claude's own prompt leaves room.
-const SMALL_WINDOW: i64 = 131072;
-/// The environment and arguments for claude on a relay model: the relay's address and key; the window to compact
-/// by (given as flag settings, which come before the user's own settings); for a small window, only Bash, Read,
-/// Write and Edit. None: the device has no relay.
-fn relay_launch(dev: &Value, model: &str) -> Option<(Vec<(String, String)>, Vec<String>)> {
-    let g = RELAYS.lock().unwrap();
-    let (url, key, models, _) = g.as_ref()?.get(dev["name"].as_str().unwrap_or(""))?.clone();
-    Some(relay_args(&url, &key, &models, model))
-}
-pub(crate) fn relay_args(url: &str, key: &str, models: &[Value], model: &str) -> (Vec<(String, String)>, Vec<String>) {
-    let env = vec![("ANTHROPIC_BASE_URL".to_string(), url.to_string()), ("ANTHROPIC_AUTH_TOKEN".to_string(), key.to_string())];
-    let window = relay_window(models, model).filter(|w| *w > 0).unwrap_or(SMALL_WINDOW);
-    let w = window.to_string();
-    let mut args = vec!["--settings".to_string(), json!({"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": w, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": w}}).to_string()];
-    if window <= SMALL_WINDOW { args.extend(["--tools".to_string(), "Bash,Read,Write,Edit".to_string()]); }
-    (env, args)
-}
-
-/// What an agent's command line sets that is also a topic's own choice: `--model X` (the model) and codex's
-/// `-c service_tier=X` (fast mode). Switching between two agents that run the same program keeps the session and
-/// carries these over to the topic (see same_program).
-pub fn cmd_model(cmd: &str) -> Option<String> {
-    let w: Vec<&str> = cmd.split_whitespace().collect();
-    w.iter().position(|x| *x == "--model" || *x == "-m").and_then(|i| w.get(i + 1)).map(|m| m.to_string())
-        .or_else(|| w.iter().find_map(|x| x.strip_prefix("--model=")).map(String::from))
-}
-pub fn cmd_tier(cmd: &str) -> Option<String> {
-    let w: Vec<&str> = cmd.split_whitespace().collect();
-    w.windows(2).find_map(|p| ((p[0] == "-c" || p[0] == "--config") && p[1].starts_with("service_tier=")).then(|| p[1]["service_tier=".len()..].trim_matches('"').to_string()))
-}
-/// Two agents' commands run the same program (the first word): their sessions are the same ones.
-pub fn same_program(a: &str, b: &str) -> bool { a.split_whitespace().next().is_some_and(|x| Some(x) == b.split_whitespace().next()) }
 
 /// Built-ins that end the agent's process (the session is kept, so the next message resumes it).
 pub fn is_quit(name: &str) -> bool { matches!(name, "exit" | "quit") }
@@ -224,8 +133,6 @@ pub struct Agent {
     thread: Arc<Mutex<Option<String>>>,
     turn: Arc<Mutex<Option<String>>>,
     model: Arc<Mutex<Option<String>>>,
-    /// claude on a relay model for this process only (see temp_model): the relay's address and key
-    extra_env: Vec<(String, String)>,
 }
 
 fn env(spec: &Spec) -> Vec<(String, String)> {
@@ -313,7 +220,7 @@ impl Agent {
         let mut a = Agent { kind: spec.kind, stdin: Arc::new(Mutex::new(None)), child: Arc::new(Mutex::new(None)), spec, tx,
                             busy: Arc::new(Mutex::new(false)), interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)), queue: Arc::new(Mutex::new(vec![])), pending: Arc::new(Mutex::new(HashMap::new())),
                             next: Arc::new(std::sync::atomic::AtomicU64::new(0)), info: Arc::new(Mutex::new(Value::Null)), thread: Arc::new(Mutex::new(None)),
-                            turn: Arc::new(Mutex::new(None)), model: Arc::new(Mutex::new(None)), extra_env: vec![] };
+                            turn: Arc::new(Mutex::new(None)), model: Arc::new(Mutex::new(None)) };
         match a.kind {
             Kind::Claude => a.start_claude()?,
             Kind::Pi => a.start_pi()?,
@@ -324,9 +231,7 @@ impl Agent {
     }
 
     fn spawn(&mut self, args: Vec<String>) -> Result<(std::process::ChildStdout, Arc<Mutex<String>>), String> {
-        let mut e = env(&self.spec);
-        e.extend(self.extra_env.clone());
-        let mut c = crate::host::agent(&self.spec.dev, &self.spec.dir, &refs(&e), &self.spec.command, &args);
+        let mut c = crate::host::agent(&self.spec.dev, &self.spec.dir, &refs(&env(&self.spec)), &self.spec.command, &args);
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
         *self.stdin.lock().unwrap() = child.stdin.take();
         let out = child.stdout.take().unwrap();
@@ -350,15 +255,7 @@ impl Agent {
         // the model picked with /model in this topic (claude forgets it when its process ends). None picked: on a
         // resume say "default" all the same, or claude goes on with the model the conversation last used
         // ("default" is the one the settings give, project settings included)
-        let mut picked = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
-        // a relay model picked for this session only: this process goes through the relay (its address and key as the
-        // device's own claude settings have them), with the model's context window; nothing of it is kept
-        if let Some(m) = take_temp_model(&self.spec.tid) {
-            match relay_launch(&self.spec.dev, &m) {
-                Some((env, extra)) => { self.extra_env = env; args.extend(extra); picked = Some(m); relay_live(&self.spec.tid, true); }
-                None => relay_live(&self.spec.tid, false),
-            }
-        } else { relay_live(&self.spec.tid, false); }
+        let picked = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
         if let Some(m) = picked.or_else(|| self.spec.resume.as_ref().map(|_| "default".to_string())) { args.push("--model".into()); args.push(m); }
         // claude leaves its thinking out unless asked; the summaries Anthropic's API gives are shown as steps
         args.extend(params::args("claude_fixed_args"));
@@ -393,10 +290,6 @@ impl Agent {
         let sid = self.spec.resume.clone().unwrap_or_else(|| format!("exterior-{}-{}", crate::brief::topic_id(&self.spec.tid), crate::store::now()));
         let mut args: Vec<String> = vec!["--mode".into(), "rpc".into(), "--session-id".into(), sid.clone()];
         if !self.spec.prompt.is_empty() { args.push("--append-system-prompt".into()); args.push(self.spec.prompt.clone()); }
-        // a model given when the topic was opened (exterior topic open --model), for a new session
-        if self.spec.resume.is_none() {
-            if let Some(m) = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()) { args.push("--model".into()); args.push(m.to_string()); }
-        }
         let (out, last) = self.spawn(args)?;
         let _ = self.tx.send(Ev::Session { tid: self.spec.tid.clone(), gen: self.spec.gen, id: sid });
         let (tx, tid, gen, child, busy, pending) = (self.tx.clone(), self.spec.tid.clone(), self.spec.gen, self.child.clone(), self.busy.clone(), self.pending.clone());
@@ -412,8 +305,6 @@ impl Agent {
 
     /// codex: one `codex app-server` per session, kept running; each message is a turn on the same thread.
     fn start_codex(&mut self) -> Result<(), String> {
-        // the model picked with /model in this topic, kept across restarts
-        *self.model.lock().unwrap() = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
         let (out, last) = self.spawn(vec!["app-server".into()])?;
         let (tx, tid, gen, child, busy, pending) = (self.tx.clone(), self.spec.tid.clone(), self.spec.gen, self.child.clone(), self.busy.clone(), self.pending.clone());
         let (stdin, queue, thread, turn, model) = (self.stdin.clone(), self.queue.clone(), self.thread.clone(), self.turn.clone(), self.model.clone());
@@ -522,7 +413,7 @@ impl Agent {
                         // the next waiting message, if any
                         let next = { let mut q = queue.lock().unwrap(); if q.is_empty() { None } else { Some(q.remove(0)) } };
                         match (next, thread.lock().unwrap().clone()) {
-                            (Some(t), Some(th)) => { let _ = put(&stdin, &codex_turn(&tid, &th, &t, model.lock().unwrap().clone())); }
+                            (Some(t), Some(th)) => { let _ = put(&stdin, &codex_turn(&th, &t, model.lock().unwrap().clone())); }
                             _ => { *busy.lock().unwrap() = false; }
                         }
                     }
@@ -556,7 +447,7 @@ impl Agent {
                     if new { let _ = tx.send(Ev::Session { tid: spec.tid.clone(), gen: spec.gen, id: t.clone() }); }
                     let next = if q.is_empty() { None } else { Some(q.remove(0)) };
                     drop(q);
-                    match next { Some(m) => { let _ = put(&stdin, &codex_turn(&spec.tid, &t, &m, model.lock().unwrap().clone())); } None => *busy.lock().unwrap() = false }
+                    match next { Some(m) => { let _ = put(&stdin, &codex_turn(&t, &m, model.lock().unwrap().clone())); } None => *busy.lock().unwrap() = false }
                 }
                 Err(e) => {
                     queue.lock().unwrap().clear();
@@ -640,7 +531,7 @@ impl Agent {
                     let th = self.thread.lock().unwrap().clone();
                     match th.filter(|_| !was_busy) { Some(th) => th, None => { q.push(text.to_string()); return Ok(()); } }
                 };
-                put(&self.stdin, &codex_turn(&self.spec.tid, &th, text, self.model.lock().unwrap().clone()))
+                put(&self.stdin, &codex_turn(&th, text, self.model.lock().unwrap().clone()))
             }
             Kind::Agy => {
                 // one prompt at a time, and only once the session is there: otherwise it waits in the queue
@@ -754,12 +645,7 @@ impl Ctl {
                 let (p, m) = (c.provider.clone().unwrap_or_default(), c.id.clone());
                 self.ask(|id| json!({"type": "set_model", "id": id, "provider": p, "modelId": m}))?
             }
-            Kind::Codex => {
-                *self.model.lock().unwrap() = Some(value.to_string());
-                // kept, so a restart (which resumes) uses it again
-                crate::store::note_set(&self.tid, "model", if value == "default" { Value::Null } else { json!(value) });
-                return Ok(Value::Null);
-            }
+            Kind::Codex => { *self.model.lock().unwrap() = Some(value.to_string()); return Ok(Value::Null); }
             Kind::Agy => {
                 let th = self.thread.lock().unwrap().clone().ok_or(text::AGY_NOT_READY)?;
                 let r = self.ask(|id| rpc(id, "session/set_model", json!({"sessionId": th, "modelId": value})))?;
@@ -804,11 +690,6 @@ impl Ctl {
                     .pipe(|mut r| { r["data"]["_dir"] = json!(dir); r })
             }
             (Kind::Pi, "resume") | (Kind::Pi, "import") => self.ask(|id| json!({"type": "switch_session", "id": id, "sessionPath": arg}))?,
-            (Kind::Codex, "fast") => {
-                let on = match arg.trim() { "on" | "fast" | "开" => true, "off" | "default" | "关" => false, "" => codex_tier(&self.tid).as_deref() != Some("fast"), a => return Err(text::fast_usage(a)) };
-                crate::store::note_set(&self.tid, "service_tier", json!(if on { "fast" } else { "default" }));
-                return Ok(json!(text::fast_set(on)));
-            }
             (Kind::Codex, "clear") => codex("thread/start", start_params())?,
             (Kind::Codex, "usage") => codex("account/usage/read", json!({}))?,
             // with the topic's own sandbox (codex's default for command/exec is its configured one, which may not let git
@@ -921,16 +802,11 @@ pub fn review_target(arg: &str) -> Value {
     else { json!({"type": "baseBranch", "branch": a}) }
 }
 
-fn codex_turn(tid: &str, thread: &str, text: &str, model: Option<String>) -> Value {
+fn codex_turn(thread: &str, text: &str, model: Option<String>) -> Value {
     let mut p = json!({"threadId": thread, "input": [{"type": "text", "text": text}]});
     if let Some(m) = model { p["model"] = json!(m); }
-    // the topic's fast mode (/fast on|off): "fast" or "default"; not set, whatever codex is configured with
-    if let Some(t) = codex_tier(tid) { p["serviceTier"] = json!(t); }
     json!({"jsonrpc": "2.0", "id": format!("turn-{}", crate::store::now()), "method": "turn/start", "params": p})
 }
-
-/// The topic's service tier for codex, as set with /fast: "fast" or "default"; None when never set.
-fn codex_tier(tid: &str) -> Option<String> { crate::store::note(tid)["service_tier"].as_str().filter(|t| !t.is_empty()).map(String::from) }
 
 /// claude's output (stream-json), one JSON line after another, as events.
 #[allow(clippy::too_many_arguments)]
