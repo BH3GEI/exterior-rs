@@ -2613,13 +2613,8 @@ mod tests {
         assert!(agents::relay_model_in(&models, "inkling/inkling-2-mini") && agents::relay_model_in(&models, "deepseek/x") && agents::relay_model_in(&models, "plain"));
         assert!(!agents::relay_model_in(&models, "auto") && !agents::relay_model_in(&models, "opus") && !agents::relay_model_in(&models, "claude-opus-5-5")
                 && !agents::relay_model_in(&models, "default") && !agents::relay_model_in(&models, ""));
-        // no window known: the small one, and only the basic tools
-        let (env, args) = agents::relay_args("https://r", "k", &models, "inkling/inkling-2-mini");
-        assert_eq!(env[0], ("ANTHROPIC_BASE_URL".to_string(), "https://r".to_string()));
-        assert!(args[1].contains("\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\":\"131072\"") && args.ends_with(&["--tools".to_string(), "Bash,Read,Write,Edit".to_string()]));
-        // a big window: that window, all the tools
-        let (_, args) = agents::relay_args("https://r", "k", &models, "kimi/kimi-for-coding");
-        assert!(args[1].contains("1048576") && !args.contains(&"--tools".to_string()));
+        // only the relay's address and key: nothing per model
+        assert_eq!(agents::relay_env("https://r", "k"), vec![("ANTHROPIC_BASE_URL".to_string(), "https://r".to_string()), ("ANTHROPIC_AUTH_TOKEN".to_string(), "k".to_string())]);
     }
     #[test]
     fn same_program_switch() {

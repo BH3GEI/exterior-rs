@@ -108,28 +108,15 @@ pub(crate) fn relay_model_in(models: &[Value], model: &str) -> bool {
     if entry.is_some_and(|e| e["models"].is_array()) { return false; }
     m.contains('/') || entry.is_some()
 }
-/// The relay model's context window as the relay's list gives it (context_length, context_window, limit.context).
-fn relay_window(models: &[Value], model: &str) -> Option<i64> {
-    let e = models.iter().find(|x| x["id"] == model)?;
-    e["context_length"].as_i64().or(e["context_window"].as_i64()).or(e["limit"]["context"].as_i64())
-}
-/// A small window (or none known): this many tokens, and only the basic tools, so claude's own prompt leaves room.
-const SMALL_WINDOW: i64 = 131072;
-/// The environment and arguments for claude on a relay model: the relay's address and key; the window to compact
-/// by (given as flag settings, which come before the user's own settings); for a small window, only Bash, Read,
-/// Write and Edit. None: the device has no relay.
-fn relay_launch(dev: &Value, model: &str) -> Option<(Vec<(String, String)>, Vec<String>)> {
+/// The environment for claude on a relay model: the relay's address and key, nothing else. None: the device has
+/// no relay.
+fn relay_launch(dev: &Value) -> Option<Vec<(String, String)>> {
     let g = RELAYS.lock().unwrap();
-    let (url, key, models, _) = g.as_ref()?.get(dev["name"].as_str().unwrap_or(""))?.clone();
-    Some(relay_args(&url, &key, &models, model))
+    let (url, key, _, _) = g.as_ref()?.get(dev["name"].as_str().unwrap_or(""))?.clone();
+    Some(relay_env(&url, &key))
 }
-pub(crate) fn relay_args(url: &str, key: &str, models: &[Value], model: &str) -> (Vec<(String, String)>, Vec<String>) {
-    let env = vec![("ANTHROPIC_BASE_URL".to_string(), url.to_string()), ("ANTHROPIC_AUTH_TOKEN".to_string(), key.to_string())];
-    let window = relay_window(models, model).filter(|w| *w > 0).unwrap_or(SMALL_WINDOW);
-    let w = window.to_string();
-    let mut args = vec!["--settings".to_string(), json!({"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": w, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": w}}).to_string()];
-    if window <= SMALL_WINDOW { args.extend(["--tools".to_string(), "Bash,Read,Write,Edit".to_string()]); }
-    (env, args)
+pub(crate) fn relay_env(url: &str, key: &str) -> Vec<(String, String)> {
+    vec![("ANTHROPIC_BASE_URL".to_string(), url.to_string()), ("ANTHROPIC_AUTH_TOKEN".to_string(), key.to_string())]
 }
 
 /// What an agent's command line sets that is also a topic's own choice: `--model X` (the model) and codex's
@@ -352,10 +339,10 @@ impl Agent {
         // ("default" is the one the settings give, project settings included)
         let mut picked = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
         // a relay model picked for this session only: this process goes through the relay (its address and key as the
-        // device's own claude settings have them), with the model's context window; nothing of it is kept
+        // device's own claude settings have them); nothing of it is kept
         if let Some(m) = take_temp_model(&self.spec.tid) {
-            match relay_launch(&self.spec.dev, &m) {
-                Some((env, extra)) => { self.extra_env = env; args.extend(extra); picked = Some(m); relay_live(&self.spec.tid, true); }
+            match relay_launch(&self.spec.dev) {
+                Some(env) => { self.extra_env = env; picked = Some(m); relay_live(&self.spec.tid, true); }
                 None => relay_live(&self.spec.tid, false),
             }
         } else { relay_live(&self.spec.tid, false); }
