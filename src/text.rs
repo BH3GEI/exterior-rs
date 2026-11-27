@@ -403,6 +403,7 @@ pub fn already_agent(cur: &str) -> String { format!("当前已在使用 {cur}。
 pub fn switched_agent(want: &str) -> String { format!("已切换到 {want}。") }
 pub fn switched_same(want: &str, carried: &str) -> String { format!("已切换到 {want}，同一程序，保留原会话{carried}。") }
 pub fn relay_model_set(m: &str) -> String { format!("已临时切到 relay 模型 {m}：只对本次会话有效，claude 从下一条消息起经 relay 运行（续接原会话）；进程或 exterior 重启后回到 agent 默认。") }
+pub fn relay_unknown(m: &str) -> String { format!("还没读到本设备的 relay 配置，没有切到 {m}；正在读取，几秒后再试。") }
 pub fn relay_model_busy(m: &str) -> String { format!("正在执行回合，没有切到 {m}；等这一轮结束后再切。") }
 pub fn fast_set(on: bool) -> String { if on { "本话题 Fast 模式已开（service tier fast），从下一轮起生效。".into() } else { "本话题 Fast 模式已关（default）。".into() } }
 pub fn fast_usage(a: &str) -> String { format!("不认识「{a}」：/fast on 或 /fast off（不带参数是切换）") }

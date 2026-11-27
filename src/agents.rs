@@ -99,6 +99,8 @@ pub fn is_relay_model(dev: &Value, model: &str) -> bool {
     let Some((_, _, models, _)) = g.as_ref().and_then(|r| r.get(dev["name"].as_str().unwrap_or(""))) else { return false };
     relay_model_in(models, model)
 }
+/// "provider/model" (not claude-*): a relay's model by its name alone.
+pub fn looks_relay(model: &str) -> bool { let m = model.trim(); m.contains('/') && !m.starts_with("claude-") }
 pub(crate) fn relay_model_in(models: &[Value], model: &str) -> bool {
     let m = model.trim();
     if m.is_empty() || m == "default" || m.starts_with("claude-") { return false; }

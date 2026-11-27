@@ -1467,6 +1467,8 @@ fn run(sessions: Sessions) {
     }
     let mut refreshed = Instant::now();
     let mut inbound = Inbound::default();
+    // each device's relay, read right away (a relay model may be picked before the first refresh)
+    for d in store::config()["devices"].as_array().cloned().unwrap_or_default() { std::thread::spawn(move || agents::refresh_relay(&d)); }
     loop {
         if refreshed.elapsed() > params::secs("refresh_s") {
             refresh(&sessions);
@@ -2310,7 +2312,14 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
             let arg = chosen(chat, orig, &arg).unwrap_or(arg.clone());
             // claude's /model only lasts for its process: kept, so a restart (which resumes) uses it again
             let relay = cur_kind == Some(Kind::Claude) && orig == "model" && dev.as_ref().is_some_and(|d| agents::is_relay_model(d, &arg));
-            if relay {
+            // a relay model ("provider/model") before the device's relay is known (just after a start): not taken as
+            // an Anthropic model either, which would be kept and fail at the next start
+            let unknown = !relay && cur_kind == Some(Kind::Claude) && orig == "model" && agents::looks_relay(&arg)
+                && dev.as_ref().is_some_and(|d| agents::relay_read_at(d) == 0);
+            if unknown {
+                if let Some(d) = dev.clone() { std::thread::spawn(move || agents::refresh_relay(&d)); }
+                reply = Some(text::relay_unknown(&arg));
+            } else if relay {
                 // a relay model: for this session only (nothing kept). claude goes through the relay from its next
                 // start, which is now if no turn runs (the session is resumed)
                 if s.pending { reply = Some(text::relay_model_busy(&arg)); }
