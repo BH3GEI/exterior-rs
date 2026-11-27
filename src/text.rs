@@ -323,20 +323,31 @@ pub fn watching(list: &[String]) -> String {
 pub fn watch_on(c: &str) -> String { format!("开始盯 {}：有新消息时，exterior 会攒一小批交给你", watch_name(c)) }
 pub fn watch_off(c: &str) -> String { format!("不再盯 {}", watch_name(c)) }
 pub fn watch_muted(c: &str) -> String { format!("已排除（静音）{c}：盯全部会话时不再收到它的消息；再 exterior watch 它一次即恢复") }
-pub const SCHEDULE_USAGE: &str = "用法：exterior schedule list | exterior schedule add <HH:MM> <话题名> <内容> | exterior schedule rm <编号>（时间按 exterior 所在机器的时区，懒猫上是旧金山时间）";
+pub const SCHEDULE_USAGE: &str = "用法：exterior schedule list | exterior schedule add <HH:MM> <话题名> <内容> | exterior schedule add every <10m|2h> [--from HH:MM --to HH:MM] <话题名> <内容> | exterior schedule rm <编号>（时间按 exterior 所在机器的时区，懒猫上是旧金山时间；按间隔重复的，话题正忙时跳过那一次）";
 pub const SCHEDULE_BARS: &str = "内容里不能有「||」（它是定时消息之间的分隔符）";
 pub fn schedule_list(entries: &[String]) -> String {
     if entries.is_empty() { return "没有定时消息".into(); }
-    let mut t = String::from("定时消息（每天一次，时间按 exterior 所在机器的时区，懒猫上是旧金山时间）：");
-    for (i, e) in entries.iter().enumerate() {
-        let mut f = e.splitn(3, '|');
-        let (at, topic, body) = (f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim());
-        t.push_str(&format!("\n{}. {at} | {topic} | {body}", i + 1));
-    }
+    let mut t = String::from("定时消息（HH:MM 每天一次；「每 N 分钟」按间隔重复，话题正忙时跳过那一次；时间按 exterior 所在机器的时区，懒猫上是旧金山时间）：");
+    for (i, e) in entries.iter().enumerate() { t.push_str(&format!("\n{}. {}", i + 1, schedule_line(e))); }
     t
 }
-pub fn schedule_added(n: usize, e: &str) -> String { format!("已添加第 {n} 条：{}", e.replace('|', " | ")) }
-pub fn schedule_removed(n: usize, e: &str) -> String { format!("已删除第 {n} 条：{}", e.replace('|', " | ")) }
+/// One entry as shown: "every 30m 09:00-18:00" reads 每 30 分钟（09:00–18:00）.
+fn schedule_line(e: &str) -> String {
+    let mut f = e.splitn(3, '|');
+    let (at, topic, body) = (f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim());
+    let at = match at.strip_prefix("every ") {
+        Some(r) => {
+            let mut w = r.split_whitespace();
+            let iv = w.next().unwrap_or("").trim_end_matches('m').to_string();
+            let iv = match iv.parse::<u32>() { Ok(m) if m % 60 == 0 => format!("每 {} 小时", m / 60), Ok(m) => format!("每 {m} 分钟"), _ => r.to_string() };
+            match w.next() { Some(win) => format!("{iv}（{}）", win.replace('-', "–")), None => format!("{iv} ") }
+        }
+        None => format!("{at} "),
+    };
+    format!("{at}| {topic} | {body}")
+}
+pub fn schedule_added(n: usize, e: &str) -> String { format!("已添加第 {n} 条：{}", schedule_line(e)) }
+pub fn schedule_removed(n: usize, e: &str) -> String { format!("已删除第 {n} 条：{}", schedule_line(e)) }
 pub fn schedule_no_topic(t: &str, near: &str) -> String {
     if near.is_empty() { format!("没有叫「{t}」的话题；话题名要和 Telegram 里的一致（含空格）") } else { format!("没有叫「{t}」的话题。名字相近的有：{near}") }
 }
@@ -358,6 +369,7 @@ pub const SEND_STILL_RUNNING: &str = "这条请求还在处理中（exterior 已
 pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> <agent> | exterior topic model <话题名> <模型>";
 pub fn topic_busy(t: &str) -> String { format!("「{t}」正在执行回合，没有切换；等它这一轮结束后再试。") }
 pub fn topic_agent_set(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}，上下文正在转交。") }
+pub fn topic_agent_same(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}（同一程序，保留原会话）。") }
 pub fn topic_model_set(t: &str, m: &str) -> String { format!("已在「{t}」执行 /model {m}，结果见该话题。") }
 pub fn topic_opened(name: &str, chat: &str, link: &str) -> String { format!("已开话题「{name}」：{chat} {link}（exterior 会接管并启动 agent；用 exterior send {name} <任务> 交代任务）") }
 pub fn topic_closed(name: &str, chat: &str) -> String { format!("已关闭话题「{name}」（{chat}）") }
@@ -389,6 +401,12 @@ pub fn current_agent(cur: &str) -> String { format!("当前使用 {cur}。请选
 pub fn no_such_agent(want: &str, list: &str) -> String { format!("不存在名为「{want}」的 agent。可用的 agent：{list}") }
 pub fn already_agent(cur: &str) -> String { format!("当前已在使用 {cur}。") }
 pub fn switched_agent(want: &str) -> String { format!("已切换到 {want}。") }
+pub fn switched_same(want: &str, carried: &str) -> String { format!("已切换到 {want}，同一程序，保留原会话{carried}。") }
+pub fn relay_model_set(m: &str) -> String { format!("已临时切到 relay 模型 {m}：只对本次会话有效，claude 从下一条消息起经 relay 运行（续接原会话）；进程或 exterior 重启后回到 agent 默认。") }
+pub fn relay_unknown(m: &str) -> String { format!("还没读到本设备的 relay 配置，没有切到 {m}；正在读取，几秒后再试。") }
+pub fn relay_model_busy(m: &str) -> String { format!("正在执行回合，没有切到 {m}；等这一轮结束后再切。") }
+pub fn fast_set(on: bool) -> String { if on { "本话题 Fast 模式已开（service tier fast），从下一轮起生效。".into() } else { "本话题 Fast 模式已关（default）。".into() } }
+pub fn fast_usage(a: &str) -> String { format!("不认识「{a}」：/fast on 或 /fast off（不带参数是切换）") }
 pub fn transferring(want: &str) -> String { format!("正在将上下文转交给 {want}。") }
 pub fn no_such_command(head: &str) -> String { format!("不存在命令 /{head}。") }
 pub fn say_failed(e: &str) -> String { sys_warn(&format!("无法将消息交给 agent：{e}")) }
