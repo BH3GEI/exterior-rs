@@ -31,7 +31,7 @@ pub const BUILTINS: &[(Kind, &str)] = &[
     (Kind::Codex, "usage"), (Kind::Codex, "review"), (Kind::Codex, "diff"), (Kind::Codex, "rename"), (Kind::Codex, "resume"),
     (Kind::Codex, "fork"), (Kind::Codex, "archive"), (Kind::Codex, "goal"), (Kind::Codex, "mcp"), (Kind::Codex, "apps"),
     (Kind::Codex, "plugins"), (Kind::Codex, "skills"), (Kind::Codex, "hooks"), (Kind::Codex, "copy"), (Kind::Codex, "logout"),
-    (Kind::Codex, "quit"), (Kind::Codex, "exit"),
+    (Kind::Codex, "quit"), (Kind::Codex, "exit"), (Kind::Codex, "fast"),
     (Kind::Agy, "model"), (Kind::Agy, "resume"),
 ];
 
@@ -49,12 +49,27 @@ pub fn builtin_desc(kind: Kind, name: &str) -> String {
             "mcp" => "list MCP tools; /mcp verbose or /mcp login <name> [--environment <id>]", "apps" => "manage apps",
             "plugins" => "browse plugins", "skills" => "use skills to improve how Codex performs specific tasks",
             "hooks" => "view and manage lifecycle hooks", "copy" => "copy the last response or part of it", "logout" => "log out of Codex",
-            "quit" | "exit" => "exit Codex", _ => "",
+            "quit" | "exit" => "exit Codex", "fast" => "toggle Fast mode (service tier fast) for this topic: /fast on|off", _ => "",
         };
         if !d.is_empty() { return d.to_string(); }
     }
     text::builtin_desc(name)
 }
+
+/// What an agent's command line sets that is also a topic's own choice: `--model X` (the model) and codex's
+/// `-c service_tier=X` (fast mode). Switching between two agents that run the same program keeps the session and
+/// carries these over to the topic (see same_program).
+pub fn cmd_model(cmd: &str) -> Option<String> {
+    let w: Vec<&str> = cmd.split_whitespace().collect();
+    w.iter().position(|x| *x == "--model" || *x == "-m").and_then(|i| w.get(i + 1)).map(|m| m.to_string())
+        .or_else(|| w.iter().find_map(|x| x.strip_prefix("--model=")).map(String::from))
+}
+pub fn cmd_tier(cmd: &str) -> Option<String> {
+    let w: Vec<&str> = cmd.split_whitespace().collect();
+    w.windows(2).find_map(|p| ((p[0] == "-c" || p[0] == "--config") && p[1].starts_with("service_tier=")).then(|| p[1]["service_tier=".len()..].trim_matches('"').to_string()))
+}
+/// Two agents' commands run the same program (the first word): their sessions are the same ones.
+pub fn same_program(a: &str, b: &str) -> bool { a.split_whitespace().next().is_some_and(|x| Some(x) == b.split_whitespace().next()) }
 
 /// Built-ins that end the agent's process (the session is kept, so the next message resumes it).
 pub fn is_quit(name: &str) -> bool { matches!(name, "exit" | "quit") }
@@ -305,6 +320,8 @@ impl Agent {
 
     /// codex: one `codex app-server` per session, kept running; each message is a turn on the same thread.
     fn start_codex(&mut self) -> Result<(), String> {
+        // the model picked with /model in this topic, kept across restarts
+        *self.model.lock().unwrap() = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
         let (out, last) = self.spawn(vec!["app-server".into()])?;
         let (tx, tid, gen, child, busy, pending) = (self.tx.clone(), self.spec.tid.clone(), self.spec.gen, self.child.clone(), self.busy.clone(), self.pending.clone());
         let (stdin, queue, thread, turn, model) = (self.stdin.clone(), self.queue.clone(), self.thread.clone(), self.turn.clone(), self.model.clone());
@@ -413,7 +430,7 @@ impl Agent {
                         // the next waiting message, if any
                         let next = { let mut q = queue.lock().unwrap(); if q.is_empty() { None } else { Some(q.remove(0)) } };
                         match (next, thread.lock().unwrap().clone()) {
-                            (Some(t), Some(th)) => { let _ = put(&stdin, &codex_turn(&th, &t, model.lock().unwrap().clone())); }
+                            (Some(t), Some(th)) => { let _ = put(&stdin, &codex_turn(&tid, &th, &t, model.lock().unwrap().clone())); }
                             _ => { *busy.lock().unwrap() = false; }
                         }
                     }
@@ -447,7 +464,7 @@ impl Agent {
                     if new { let _ = tx.send(Ev::Session { tid: spec.tid.clone(), gen: spec.gen, id: t.clone() }); }
                     let next = if q.is_empty() { None } else { Some(q.remove(0)) };
                     drop(q);
-                    match next { Some(m) => { let _ = put(&stdin, &codex_turn(&t, &m, model.lock().unwrap().clone())); } None => *busy.lock().unwrap() = false }
+                    match next { Some(m) => { let _ = put(&stdin, &codex_turn(&spec.tid, &t, &m, model.lock().unwrap().clone())); } None => *busy.lock().unwrap() = false }
                 }
                 Err(e) => {
                     queue.lock().unwrap().clear();
@@ -531,7 +548,7 @@ impl Agent {
                     let th = self.thread.lock().unwrap().clone();
                     match th.filter(|_| !was_busy) { Some(th) => th, None => { q.push(text.to_string()); return Ok(()); } }
                 };
-                put(&self.stdin, &codex_turn(&th, text, self.model.lock().unwrap().clone()))
+                put(&self.stdin, &codex_turn(&self.spec.tid, &th, text, self.model.lock().unwrap().clone()))
             }
             Kind::Agy => {
                 // one prompt at a time, and only once the session is there: otherwise it waits in the queue
@@ -645,7 +662,12 @@ impl Ctl {
                 let (p, m) = (c.provider.clone().unwrap_or_default(), c.id.clone());
                 self.ask(|id| json!({"type": "set_model", "id": id, "provider": p, "modelId": m}))?
             }
-            Kind::Codex => { *self.model.lock().unwrap() = Some(value.to_string()); return Ok(Value::Null); }
+            Kind::Codex => {
+                *self.model.lock().unwrap() = Some(value.to_string());
+                // kept, so a restart (which resumes) uses it again
+                crate::store::note_set(&self.tid, "model", if value == "default" { Value::Null } else { json!(value) });
+                return Ok(Value::Null);
+            }
             Kind::Agy => {
                 let th = self.thread.lock().unwrap().clone().ok_or(text::AGY_NOT_READY)?;
                 let r = self.ask(|id| rpc(id, "session/set_model", json!({"sessionId": th, "modelId": value})))?;
@@ -690,6 +712,11 @@ impl Ctl {
                     .pipe(|mut r| { r["data"]["_dir"] = json!(dir); r })
             }
             (Kind::Pi, "resume") | (Kind::Pi, "import") => self.ask(|id| json!({"type": "switch_session", "id": id, "sessionPath": arg}))?,
+            (Kind::Codex, "fast") => {
+                let on = match arg.trim() { "on" | "fast" | "开" => true, "off" | "default" | "关" => false, "" => codex_tier(&self.tid).as_deref() != Some("fast"), a => return Err(text::fast_usage(a)) };
+                crate::store::note_set(&self.tid, "service_tier", json!(if on { "fast" } else { "default" }));
+                return Ok(json!(text::fast_set(on)));
+            }
             (Kind::Codex, "clear") => codex("thread/start", start_params())?,
             (Kind::Codex, "usage") => codex("account/usage/read", json!({}))?,
             // with the topic's own sandbox (codex's default for command/exec is its configured one, which may not let git
@@ -802,11 +829,16 @@ pub fn review_target(arg: &str) -> Value {
     else { json!({"type": "baseBranch", "branch": a}) }
 }
 
-fn codex_turn(thread: &str, text: &str, model: Option<String>) -> Value {
+fn codex_turn(tid: &str, thread: &str, text: &str, model: Option<String>) -> Value {
     let mut p = json!({"threadId": thread, "input": [{"type": "text", "text": text}]});
     if let Some(m) = model { p["model"] = json!(m); }
+    // the topic's fast mode (/fast on|off): "fast" or "default"; not set, whatever codex is configured with
+    if let Some(t) = codex_tier(tid) { p["serviceTier"] = json!(t); }
     json!({"jsonrpc": "2.0", "id": format!("turn-{}", crate::store::now()), "method": "turn/start", "params": p})
 }
+
+/// The topic's service tier for codex, as set with /fast: "fast" or "default"; None when never set.
+fn codex_tier(tid: &str) -> Option<String> { crate::store::note(tid)["service_tier"].as_str().filter(|t| !t.is_empty()).map(String::from) }
 
 /// claude's output (stream-json), one JSON line after another, as events.
 #[allow(clippy::too_many_arguments)]

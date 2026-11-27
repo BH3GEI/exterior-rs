@@ -2217,6 +2217,26 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
             match dev.as_ref().and_then(|d| store::agent(d, &want)) {
                 None => reply = Some(text::no_such_agent(&want, &agent_names(&s.dev).join("、"))),
                 Some(_) if want == cur => reply = Some(text::already_agent(&cur)),
+                // the same program under another name (agy and agy --model x, cx1 and cx1 -c service_tier=fast): the
+                // session is the same one, so it is kept; what the old command line set becomes the topic's own choice
+                Some(w) if dev.as_ref().and_then(|d| store::agent(d, &cur)).is_some_and(|c| c["kind"] == w["kind"]
+                        && agents::same_program(c["command"].as_str().unwrap_or(""), w["command"].as_str().unwrap_or(""))) => {
+                    let old_cmd = dev.as_ref().and_then(|d| store::agent(d, &cur)).and_then(|c| c["command"].as_str().map(String::from)).unwrap_or_default();
+                    let new_cmd = w["command"].as_str().unwrap_or("").to_string();
+                    let mut carried = vec![];
+                    if n["model"].as_str().is_none_or(|m| m.is_empty()) && agents::cmd_model(&new_cmd).is_none() {
+                        if let Some(m) = agents::cmd_model(&old_cmd) { store::note_set(chat, "model", json!(m)); carried.push(format!("模型 {m}")); }
+                    }
+                    if n["service_tier"].is_null() && agents::cmd_tier(&new_cmd).is_none() {
+                        if let Some(t) = agents::cmd_tier(&old_cmd) { store::note_set(chat, "service_tier", json!(t)); carried.push(format!("service tier {t}")); }
+                    }
+                    if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); }
+                    s.agent = None; s.gen += 1; s.pending = false;
+                    store::note_set(chat, "agent", json!(want));
+                    store::note_set(chat, "last_error", Value::Null);
+                    store::log(&format!("{}: {cur} -> {want} (same program, session kept; {})", s.name, carried.join(", ")));
+                    reply = Some(text::switched_same(&want, &if carried.is_empty() { String::new() } else { format!("，沿用{}", carried.join("、")) }));
+                }
                 Some(_) => {
                     let old_session = n["session"].as_str().map(String::from);
                     let prev = old_session.as_ref().and_then(|id| cur_kind.map(|k| agents::resume_line(k, n["resolved"].as_str().unwrap_or(&cur), id)));
@@ -2647,6 +2667,17 @@ mod tests {
         assert_eq!(near_names("主协调", &names), vec!["主协调 A", "主协调 B"]);
         assert_eq!(near_names("exterior", &names), vec!["exterior 开发"]);
         assert!(near_names("完全无关", &names).is_empty());
+    }
+    #[test]
+    fn same_program_switch() {
+        assert!(agents::same_program("agy --model gemini-4-neon-high", "agy"));
+        assert!(agents::same_program("cx1 -c service_tier=fast", "cx1"));
+        assert!(!agents::same_program("cx1", "cx2") && !agents::same_program("cc1", "cc2") && !agents::same_program("", "agy"));
+        assert_eq!(agents::cmd_model("agy --model claude-opus-5-5-high"), Some("claude-opus-5-5-high".into()));
+        assert_eq!(agents::cmd_model("pi --model=relay/auto"), Some("relay/auto".into()));
+        assert_eq!(agents::cmd_model("agy"), None);
+        assert_eq!(agents::cmd_tier("cx1 -c service_tier=fast"), Some("fast".into()));
+        assert_eq!(agents::cmd_tier("cx1 -c model=x"), None);
     }
     #[test]
     fn schedule_times() {

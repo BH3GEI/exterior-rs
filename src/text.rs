@@ -400,6 +400,9 @@ pub fn current_agent(cur: &str) -> String { format!("当前使用 {cur}。请选
 pub fn no_such_agent(want: &str, list: &str) -> String { format!("不存在名为「{want}」的 agent。可用的 agent：{list}") }
 pub fn already_agent(cur: &str) -> String { format!("当前已在使用 {cur}。") }
 pub fn switched_agent(want: &str) -> String { format!("已切换到 {want}。") }
+pub fn switched_same(want: &str, carried: &str) -> String { format!("已切换到 {want}，同一程序，保留原会话{carried}。") }
+pub fn fast_set(on: bool) -> String { if on { "本话题 Fast 模式已开（service tier fast），从下一轮起生效。".into() } else { "本话题 Fast 模式已关（default）。".into() } }
+pub fn fast_usage(a: &str) -> String { format!("不认识「{a}」：/fast on 或 /fast off（不带参数是切换）") }
 pub fn transferring(want: &str) -> String { format!("正在将上下文转交给 {want}。") }
 pub fn no_such_command(head: &str) -> String { format!("不存在命令 /{head}。") }
 pub fn say_failed(e: &str) -> String { sys_warn(&format!("无法将消息交给 agent：{e}")) }
