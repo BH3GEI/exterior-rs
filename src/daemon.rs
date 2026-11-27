@@ -1654,12 +1654,16 @@ fn cc_usage(dev: &Value) -> HashMap<String, (i64, i64, String, i64, i64)> {
 
 /// The first of `list` that is there and has quota: not tried in this turn already, not refused by its own report
 /// (quota windows) or the usage cache until a reset still to come, not disabled. Among claude accounts with usage
-/// known, one under 80 % of its 5-hour window whose 7-day window resets first is taken first. None: the earliest
-/// reset of those that are full, if known.
+/// known, those at 85 % or more of their 7-day window come last (only when nothing else is left); before them, one
+/// under 80 % of its 5-hour window whose 7-day window resets first is taken first; accounts with no usage known
+/// come between. None: the earliest reset of those that are full, if known.
+/// A claude account at this share of its 7-day window or more is used only when no other is left.
+const WEEK_LAST: i64 = 85;
+
 fn pick_fallback(dev: &Value, list: &[String], tried: &[String], usage: &HashMap<String, (i64, i64, String, i64, i64)>, quota: &Value, now: i64) -> Result<String, Option<i64>> {
     let mut soonest: Option<i64> = None;
     let mut note = |t: i64| if t > now { soonest = Some(soonest.map_or(t, |s| s.min(t))); };
-    let mut best: Option<((u8, i64, usize), String)> = None;
+    let mut best: Option<((u8, u8, i64, usize), String)> = None;
     for (i, name) in list.iter().enumerate() {
         if tried.contains(name) || store::agent(dev, name).is_none() { continue; }
         let refused: Vec<i64> = quota[name]["windows"].as_array().into_iter().flatten()
@@ -1671,9 +1675,9 @@ fn pick_fallback(dev: &Value, list: &[String], tried: &[String], usage: &HashMap
                 let (h, w) = (if *r5 > 0 && *r5 <= now { 0 } else { *h }, if *r7 > 0 && *r7 <= now { 0 } else { *w });
                 if h >= 100 { note(*r5); continue; }
                 if w >= 100 { note(*r7); continue; }
-                (if h < 80 { 0 } else { 1 }, if *r7 > now { *r7 } else { i64::MAX }, i)
+                (if w >= WEEK_LAST { 2 } else { 0 }, if h < 80 { 0 } else { 1 }, if *r7 > now { *r7 } else { i64::MAX }, i)
             }
-            None => (2, 0, i),
+            None => (1, 0, 0, i),
         };
         if best.as_ref().is_none_or(|(k, _)| key < *k) { best = Some((key, name.clone())); }
     }
@@ -3049,6 +3053,17 @@ mod lane_tests {
         u.insert("cc4".to_string(), (100, 50, "ok".to_string(), now + 100, now + 900));
         let tried: Vec<String> = ["cc1", "cc3", "cc5", "cx0"].iter().map(|x| x.to_string()).collect();
         assert_eq!(pick_fallback(&dev, &list, &tried, &u, &none, now), Err(Some(now + 100)));
+        // 85 % or more of the 7-day window: last, even with the earliest reset and an empty 5-hour window
+        let mut u = HashMap::new();
+        u.insert("cc2".to_string(), (0, 0, "disabled".to_string(), 0, 0));
+        u.insert("cc3".to_string(), (0, 92, "ok".to_string(), now + 100, now + 200));
+        u.insert("cc4".to_string(), (85, 40, "ok".to_string(), now + 100, now + 900));
+        u.insert("cc5".to_string(), (10, 84, "ok".to_string(), now + 100, now + 800));
+        assert_eq!(pick_fallback(&dev, &list, &["cc1".into()], &u, &none, now), Ok("cc5".into()));
+        assert_eq!(pick_fallback(&dev, &list, &["cc1".into(), "cc5".into()], &u, &none, now), Ok("cc4".into()), "over 80 % of 5h still before 92 % of 7d");
+        // only the nearly full one and another kind left: the other kind first; the nearly full one when it is all
+        assert_eq!(pick_fallback(&dev, &list, &["cc1".into(), "cc4".into(), "cc5".into()], &u, &none, now), Ok("cx0".into()));
+        assert_eq!(pick_fallback(&dev, &list, &["cc1".into(), "cc4".into(), "cc5".into(), "cx0".into()], &u, &none, now), Ok("cc3".into()));
         // the priorities
         assert_eq!((prio(true, "答"), prio(true, "<details>x"), prio(false, "答"), prio(false, "<details>x")), (0, 1, 1, 2));
     }
