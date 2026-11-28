@@ -66,8 +66,13 @@ static RELAY_LIVE: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new
 /// Each device's relay, as its ~/.claude/settings.json gives it: (address, key, the relay's models), read now and then.
 static RELAYS: Mutex<Option<HashMap<String, (String, String, Vec<Value>, u64)>>> = Mutex::new(None);
 
+/// pi's --model: the topic's model, for a new session only (a resumed one keeps the model it has).
+fn pi_new_model(note: &Value, tid: &str, resume: bool) -> Option<String> {
+    if resume || tid.is_empty() { return None; }
+    note["model"].as_str().filter(|m| !m.is_empty()).map(String::from)
+}
 pub fn set_temp_model(tid: &str, model: &str) { TEMP_MODEL.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), model.to_string()); }
-fn take_temp_model(tid: &str) -> Option<String> { TEMP_MODEL.lock().unwrap().as_mut()?.remove(tid) }
+pub(crate) fn take_temp_model(tid: &str) -> Option<String> { TEMP_MODEL.lock().unwrap().as_mut()?.remove(tid) }
 fn relay_live(tid: &str, on: bool) {
     let mut g = RELAY_LIVE.lock().unwrap();
     let set = g.get_or_insert_with(Default::default);
@@ -380,6 +385,8 @@ impl Agent {
         let sid = self.spec.resume.clone().unwrap_or_else(|| format!("exterior-{}-{}", crate::brief::topic_id(&self.spec.tid), crate::store::now()));
         let mut args: Vec<String> = vec!["--mode".into(), "rpc".into(), "--session-id".into(), sid.clone()];
         if !self.spec.prompt.is_empty() { args.push("--append-system-prompt".into()); args.push(self.spec.prompt.clone()); }
+        // the topic's model (exterior topic open --model) for a new session; a resumed one keeps the model it has
+        if let Some(m) = pi_new_model(&crate::store::note(&self.spec.tid), &self.spec.tid, self.spec.resume.is_some()) { args.push("--model".into()); args.push(m); }
         let (out, last) = self.spawn(args)?;
         let _ = self.tx.send(Ev::Session { tid: self.spec.tid.clone(), gen: self.spec.gen, id: sid });
         let (tx, tid, gen, child, busy, pending) = (self.tx.clone(), self.spec.tid.clone(), self.spec.gen, self.child.clone(), self.busy.clone(), self.pending.clone());
@@ -1619,6 +1626,15 @@ mod error_tests {
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    #[test]
+    fn pi_model_for_new_sessions() {
+        let n = json!({"model": "m1"});
+        assert_eq!(pi_new_model(&n, "tgbot:1", false).as_deref(), Some("m1"), "a new session starts on the topic's model");
+        assert_eq!(pi_new_model(&n, "tgbot:1", true), None, "a resumed one keeps its own");
+        assert_eq!(pi_new_model(&json!({}), "tgbot:1", false), None);
+        assert_eq!(pi_new_model(&n, "", false), None, "not a topic (a test run)");
+    }
 
     fn feed_claude(lines: &[Value]) -> Vec<Ev> {
         let (tx, rx) = std::sync::mpsc::channel();

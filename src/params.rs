@@ -13,7 +13,7 @@ pub const PARAMS: &[Param] = &[
     Param { key: "test_prompt", label: "测试 agent 时发送的问题所在文件（相对 knowledge）", default: "exterior-test.md" },
     Param { key: "self_url", label: "设备访问 exterior 的地址（`exterior send` 使用；留空时，作为懒猫应用运行则用应用域名，直接运行则本机设备用 http://127.0.0.1:端口，远程设备无法使用）", default: "" },
     Param { key: "new_topic_agent", label: "exterior topic open 不带 --agent 时新话题用的 agent（须是设备 agent 表里的名字；留空则用设备的第一个 agent）", default: "" },
-    Param { key: "new_topic_model", label: "exterior topic open 不带 --model 时新话题的模型（开完即对该话题执行一次 /model；留空则不设）", default: "" },
+    Param { key: "new_topic_model", label: "exterior topic open 不带 --model 时新话题的模型（只用于默认 agent；显式 --agent 指定别的 agent 时不套用；留空则不设）", default: "" },
     Param { key: "schedules", label: "定时消息：每条「HH:MM|话题名|内容」，多条用 || 隔开；按 exterior 所在机器的时区（懒猫应用为旧金山时间），每天一次，exterior 到点把内容交给该话题的 agent", default: "" },
     Param { key: "idle_compact_min", label: "闲置压缩：一轮结束后闲置多少分钟，exterior 让 agent 执行一次 /compact（0 为关闭；Claude Code 自己用 1 小时缓存的 0.9，即 54 分钟）", default: "54" },
     Param { key: "idle_compact_tokens", label: "闲置压缩：上下文累积到多少 token 才压缩（压缩后从头累积；Claude Code 自己的默认值是 20 万）", default: "200000" },

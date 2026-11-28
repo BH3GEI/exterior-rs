@@ -356,6 +356,7 @@ pub fn stuck_exited(name: &str, m: u64, why: &str) -> String {
 }
 pub const SEND_STILL_RUNNING: &str = "这条请求还在处理中（exterior 已收到，不会重复发送），请不要再发一次";
 pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> [--agent <agent>] [--model <模型>] | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> <agent> | exterior topic model <话题名> <模型>";
+pub fn topic_exists(t: &str) -> String { format!("已有话题「{t}」，没有再开；换个名字，或用 exterior send {t} <任务> 交给它。") }
 pub fn topic_busy(t: &str) -> String { format!("「{t}」正在执行回合，没有切换；等它这一轮结束后再试。") }
 pub fn topic_agent_set(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}，上下文正在转交。") }
 pub fn topic_agent_same(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}（同一程序，保留原会话）。") }

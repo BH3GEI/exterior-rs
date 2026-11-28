@@ -671,28 +671,26 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
         // agents, else nothing is opened), and M is its topic model, as `topic model` would set it. Without them: the
         // settings new_topic_agent / new_topic_model; with neither, the device's first agent and no model
         "open" => {
-            let (name, want_agent, want_model) = open_args(name);
+            let (name, want_agent, want_model) = open_args(name)?;
             if name.is_empty() { return Err(text::TOPIC_USAGE.into()); }
-            let or_param = |w: Option<String>, key: &str| w.or_else(|| Some(params::get(key)).filter(|v| !v.is_empty()));
-            let (agent, model) = (or_param(want_agent, "new_topic_agent"), or_param(want_model, "new_topic_model"));
+            let (agent, model) = open_pick(want_agent, want_model, &params::get("new_topic_agent"), &params::get("new_topic_model"));
             let defdev = store::default_device().ok_or(text::NO_DEVICE)?;
             if let Some(a) = &agent {
                 if store::agent(&defdev, a).is_none() { return Err(text::no_such_agent(a, &agent_names(defdev["name"].as_str().unwrap_or("")).join("、"))); }
             }
+            // a topic of that name already: not opened again (its agent and model are its own)
+            if let Some(s) = LIVE.lock().unwrap().clone() { if name_taken(&s.lock().unwrap(), &name) { return Err(text::topic_exists(&name)); } }
             let v = brief::post("/api/bots/user_topic", json!({"name": name})).map_err(err)?;
             let chat = v["chat"].as_str().unwrap_or("").to_string();
-            // only a topic exterior has not seen yet: a name that brief gave back for an existing topic keeps its own
-            let fresh = !chat.is_empty() && store::note(&chat)["topic"].is_null();
-            if fresh { if let Some(a) = &agent { store::note_set(&chat, "agent", json!(a)); } }
-            if let Some(s) = LIVE.lock().unwrap().clone() { refresh(&s); }
-            if fresh {
-                if let Some(m) = &model {
-                    let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
-                    let (own, tx) = CORE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
-                    handle(&sessions, &own, &tx, &chat, &format!("/model {m}"), Src::User);
+            // set before anything starts it (the timed refresh may have noted it already, with the first agent): its
+            // first process starts on this agent and model, as the note says; no process is started here
+            if !chat.is_empty() {
+                let claude = agent.as_deref().or(defdev["agents"][0]["name"].as_str()).and_then(|a| store::agent(&defdev, a)).is_some_and(|r| r["kind"] == "claude");
+                if open_note(&chat, agent.as_deref(), model.as_deref(), claude) {
+                    store::log(&format!("open {name}: agent {}, model {}", agent.as_deref().unwrap_or("-"), model.as_deref().unwrap_or("-")));
                 }
-                store::log(&format!("open {name}: agent {}, model {}", store::note(&chat)["agent"].as_str().unwrap_or("?"), model.as_deref().unwrap_or("-")));
             }
+            if let Some(s) = LIVE.lock().unwrap().clone() { refresh(&s); }
             Ok(text::topic_opened(&name, v["chat"].as_str().unwrap_or("?"), v["link"].as_str().unwrap_or("")))
         }
         // `exterior topic agent <话题> <agent>`: switch a topic's agent as the user would with /exterior_agent (the
@@ -1673,19 +1671,49 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
     }
 }
 
-/// "名字 --agent pi --model x" → (name, agent, model); the options may come anywhere after the name's words.
-fn open_args(s: &str) -> (String, Option<String>, Option<String>) {
+/// "名字 --agent X --model M" → (name, agent, model); the options may come anywhere after the name's words. An option
+/// without its value (or followed by another option) is a usage error: nothing is opened.
+fn open_args(s: &str) -> Result<(String, Option<String>, Option<String>), String> {
     let w: Vec<&str> = s.split_whitespace().collect();
     let (mut name, mut agent, mut model) = (vec![], None, None);
     let mut i = 0;
     while i < w.len() {
         match w[i] {
-            "--agent" if i + 1 < w.len() => { agent = Some(w[i + 1].to_string()); i += 2; }
-            "--model" if i + 1 < w.len() => { model = Some(w[i + 1].to_string()); i += 2; }
+            o @ ("--agent" | "--model") => {
+                let v = w.get(i + 1).filter(|v| !v.starts_with('-')).ok_or(text::TOPIC_USAGE)?.to_string();
+                if o == "--agent" { agent = Some(v); } else { model = Some(v); }
+                i += 2;
+            }
             x => { name.push(x); i += 1; }
         }
     }
-    (name.join(" "), agent, model)
+    Ok((name.join(" "), agent, model))
+}
+
+/// A topic of this name that is still there.
+fn name_taken(ss: &HashMap<String, Session>, name: &str) -> bool { ss.values().any(|t| !t.deleted && t.name == name) }
+
+/// A just opened topic's agent and model, written to its note before anything starts it (the timed refresh may have
+/// noted it already, with the first agent): its first process starts on them; no process is started here. A topic
+/// that has a session already is left as it is (false).
+fn open_note(chat: &str, agent: Option<&str>, model: Option<&str>, claude: bool) -> bool {
+    if !store::note(chat)["session"].is_null() { return false; }
+    if let Some(a) = agent { store::note_set(chat, "agent", json!(a)); }
+    if let Some(m) = model {
+        // claude and a relay model: for its first process only, as /model does; otherwise the topic's model
+        if claude && agents::looks_relay(m) { agents::set_temp_model(chat, m); } else { store::note_set(chat, "model", json!(m)); }
+    }
+    true
+}
+
+/// A new topic's agent and model: what was given, else the settings (new_topic_agent, new_topic_model; empty is
+/// none). The default model goes with the default agent only: a topic opened on another agent gets no model it did
+/// not ask for.
+fn open_pick(agent: Option<String>, model: Option<String>, def_agent: &str, def_model: &str) -> (Option<String>, Option<String>) {
+    let some = |v: &str| Some(v.to_string()).filter(|v| !v.is_empty());
+    let default_agent = agent.is_none() || agent.as_deref() == some(def_agent).as_deref();
+    let model = model.or_else(|| if default_agent { some(def_model) } else { None });
+    (agent.or_else(|| some(def_agent)), model)
 }
 
 /// The claude accounts' usage cache (cc_usage): "cc3" → (5h %, 7d %, state, 5h reset, 7d reset).
@@ -2646,10 +2674,21 @@ mod tests {
     }
     #[test]
     fn open_options() {
-        assert_eq!(open_args("美工 新话题 --agent cc3 --model m1"), ("美工 新话题".into(), Some("cc3".into()), Some("m1".into())));
-        assert_eq!(open_args("话题 --model x"), ("话题".into(), None, Some("x".into())));
-        assert_eq!(open_args("只有名字"), ("只有名字".into(), None, None));
-        assert_eq!(open_args("名字 --agent"), ("名字 --agent".into(), None, None), "a dangling option stays in the name");
+        let ok = |n: &str, a: Option<&str>, m: Option<&str>| Ok((n.to_string(), a.map(String::from), m.map(String::from)));
+        assert_eq!(open_args("美工 新话题 --agent cc3 --model m1"), ok("美工 新话题", Some("cc3"), Some("m1")));
+        assert_eq!(open_args("话题 --model x"), ok("话题", None, Some("x")));
+        assert_eq!(open_args("只有名字"), ok("只有名字", None, None));
+        assert!(open_args("名字 --agent").is_err(), "an option without its value: nothing is opened");
+        assert!(open_args("名字 --model --agent cc3").is_err(), "an option is not taken as a value");
+        assert!(open_args("名字 --agent -x").is_err());
+        let s = |v: &str| Some(v.to_string());
+        // the default model goes with the default agent only
+        assert_eq!(open_pick(None, None, "a0", "m0"), (s("a0"), s("m0")));
+        assert_eq!(open_pick(s("cc3"), None, "a0", "m0"), (s("cc3"), None), "another agent: no default model");
+        assert_eq!(open_pick(s("a0"), None, "a0", "m0"), (s("a0"), s("m0")));
+        assert_eq!(open_pick(s("cc3"), s("m1"), "a0", "m0"), (s("cc3"), s("m1")));
+        assert_eq!(open_pick(None, None, "", ""), (None, None), "nothing set: as before");
+        assert_eq!(open_pick(s("cc3"), None, "", "m0"), (s("cc3"), None));
     }
     #[test]
     fn relay_models() {
@@ -2797,6 +2836,29 @@ mod lane_tests {
             });
         });
         port
+    }
+
+    #[test]
+    fn open_writes_note() {
+        let dir = test_dir();
+        let (sessions, _tx) = topics(&dir, &[("tgbot:9101", false)]);
+        assert!(name_taken(&sessions.lock().unwrap(), "tgbot:9101"), "a name in use: not opened again");
+        assert!(!name_taken(&sessions.lock().unwrap(), "新名字"));
+        sessions.lock().unwrap().get_mut("tgbot:9101").unwrap().deleted = true;
+        assert!(!name_taken(&sessions.lock().unwrap(), "tgbot:9101"), "a deleted one does not count");
+        // the timed refresh noted it first, with the first agent: the opened agent and model still win
+        store::note_set("tgbot:9102", "agent", json!("first"));
+        assert!(open_note("tgbot:9102", Some("a1"), Some("m1"), false));
+        assert_eq!((store::note("tgbot:9102")["agent"].clone(), store::note("tgbot:9102")["model"].clone()), (json!("a1"), json!("m1")));
+        // claude with a relay model: only for its first process, nothing kept in the note
+        assert!(open_note("tgbot:9103", Some("c"), Some("relay/x"), true));
+        assert!(store::note("tgbot:9103")["model"].is_null());
+        assert_eq!(agents::take_temp_model("tgbot:9103").as_deref(), Some("relay/x"));
+        // a topic with a session already: left alone
+        store::note_set("tgbot:9104", "session", json!("s")); store::note_set("tgbot:9104", "agent", json!("old"));
+        assert!(!open_note("tgbot:9104", Some("a1"), Some("m1"), false));
+        assert_eq!(store::note("tgbot:9104")["agent"], json!("old"));
+        assert!(store::note("tgbot:9104")["model"].is_null());
     }
 
     fn test_dir() -> std::path::PathBuf {
