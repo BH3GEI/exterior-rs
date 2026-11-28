@@ -15,6 +15,7 @@ exterior 是单个 Rust 程序，可以直接运行在 Linux、macOS、Windows �
 6. 发送：每个话题有自己的发送顺序，一个话题发得慢不会耽误其他话题；所有话题共用一个限流队列（间隔见设置项 `tg_gap_ms`）。用户正在等的回答（话题的当前回合）优先于其他消息发出。队列拥堵时，仍在运行的话题把更长时间内说的话合并成一条（`busy_merge_s`）。思考、工具调用等折叠步骤和 agent 的回答分开成条，回答单独成一条消息。
 7. 盯会话：agent 运行 `exterior watch <会话ID>`（会话ID 见 brief 的 `/api/chats`，例如以 `@chatroom` 结尾的微信群），exterior 自己向 brief 等这个会话的新消息，攒 20 秒（最多 2 分钟）一批，以「群名 → …」交给该话题的 agent；没有新消息时不打扰 agent。`exterior unwatch <会话ID>` 取消，`exterior watch` 列出正在盯的会话。exterior 本身不调用模型。
 8. 定时消息：设置项 `schedules`，每条为 `HH:MM|话题名|内容`，多条用 `||` 隔开。exterior 每天到点（按所在机器的时区，到点后两小时内补发，重启不漏）把内容以「定时 → 内容」交给该话题的 agent，可用于每天整理 knowledge 等例行工作。
+9. 开话题：`exterior topic open <话题名> [--agent <agent>] [--model <模型>]`。`--agent` 须是设备 agent 表里已有的名字，否则报错、不开话题；`--model` 原样作为该话题的模型（开完即对该话题执行一次 `/model`，同 `exterior topic model`）。不带时用设置项 `new_topic_agent`（默认 agent）和 `new_topic_model`（默认模型）；两项都留空时用设备的第一个 agent、不设模型。
 
 ## 话题之间的协作
 

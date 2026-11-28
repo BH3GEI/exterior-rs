@@ -163,7 +163,7 @@ exit $rc"#);
 # exterior watch <会话ID> / exterior unwatch <会话ID>：让 exterior 盯住一个会话（如微信群），新消息自动交给你。
 # exterior watch --all [来源]：盯某个来源（如 wechat）的全部会话，含以后新出现的；不写来源就是全部来源。exterior watch 或 --list：列出在盯什么。加 --batch 30m：本话题的新消息攒 30 分钟再交给你（off 恢复默认）；exterior watch --flush [话题]：把攒着的立刻交出。
 # exterior usage [5h|24h|7d]：各订阅当前的额度窗口，以及这段时间各话题、各订阅用了多少。
-# exterior topic open <话题名>：开一个新话题交给另一个 agent（返回 chat）；exterior topic close <话题名或 chat>：任务完成后关闭。
+# exterior topic open <话题名> [--agent X] [--model M]：开一个新话题交给另一个 agent（返回 chat；不指定时用设置里的默认 agent 和模型）；exterior topic close <话题名或 chat>：任务完成后关闭。
 # exterior draft <会话ID或名字> <内容>：写一条 brief 草稿等 Yao 处理；exterior draft list；exterior draft rm <编号>。
 # exterior schedule list / add <HH:MM> <话题名> <内容> / rm <编号>：每天定时发给某个话题的消息（旧金山时间）。
 # 由 exterior 安装，每次启动时覆盖。

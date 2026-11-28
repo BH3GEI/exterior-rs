@@ -667,10 +667,33 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
     if name.is_empty() || name.starts_with('-') { return Err(text::TOPIC_USAGE.into()); }
     let err = |(c, v): (u16, Value)| format!("{c} {}", v["error"].as_str().or(v["message"].as_str()).map(String::from).unwrap_or_else(|| v.to_string()));
     match what {
+        // `exterior topic open <话题> [--agent X] [--model M]`: the new topic starts on that agent (one of the device's
+        // agents, else nothing is opened), and M is its topic model, as `topic model` would set it. Without them: the
+        // settings new_topic_agent / new_topic_model; with neither, the device's first agent and no model
         "open" => {
+            let (name, want_agent, want_model) = open_args(name);
+            if name.is_empty() { return Err(text::TOPIC_USAGE.into()); }
+            let or_param = |w: Option<String>, key: &str| w.or_else(|| Some(params::get(key)).filter(|v| !v.is_empty()));
+            let (agent, model) = (or_param(want_agent, "new_topic_agent"), or_param(want_model, "new_topic_model"));
+            let defdev = store::default_device().ok_or(text::NO_DEVICE)?;
+            if let Some(a) = &agent {
+                if store::agent(&defdev, a).is_none() { return Err(text::no_such_agent(a, &agent_names(defdev["name"].as_str().unwrap_or("")).join("、"))); }
+            }
             let v = brief::post("/api/bots/user_topic", json!({"name": name})).map_err(err)?;
+            let chat = v["chat"].as_str().unwrap_or("").to_string();
+            // only a topic exterior has not seen yet: a name that brief gave back for an existing topic keeps its own
+            let fresh = !chat.is_empty() && store::note(&chat)["topic"].is_null();
+            if fresh { if let Some(a) = &agent { store::note_set(&chat, "agent", json!(a)); } }
             if let Some(s) = LIVE.lock().unwrap().clone() { refresh(&s); }
-            Ok(text::topic_opened(name, v["chat"].as_str().unwrap_or("?"), v["link"].as_str().unwrap_or("")))
+            if fresh {
+                if let Some(m) = &model {
+                    let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+                    let (own, tx) = CORE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+                    handle(&sessions, &own, &tx, &chat, &format!("/model {m}"), Src::User);
+                }
+                store::log(&format!("open {name}: agent {}, model {}", store::note(&chat)["agent"].as_str().unwrap_or("?"), model.as_deref().unwrap_or("-")));
+            }
+            Ok(text::topic_opened(&name, v["chat"].as_str().unwrap_or("?"), v["link"].as_str().unwrap_or("")))
         }
         // `exterior topic agent <话题> <agent>`: switch a topic's agent as the user would with /exterior_agent (the
         // context is handed over); only between turns, so a running turn is never cut off
@@ -1650,6 +1673,21 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
     }
 }
 
+/// "名字 --agent pi --model x" → (name, agent, model); the options may come anywhere after the name's words.
+fn open_args(s: &str) -> (String, Option<String>, Option<String>) {
+    let w: Vec<&str> = s.split_whitespace().collect();
+    let (mut name, mut agent, mut model) = (vec![], None, None);
+    let mut i = 0;
+    while i < w.len() {
+        match w[i] {
+            "--agent" if i + 1 < w.len() => { agent = Some(w[i + 1].to_string()); i += 2; }
+            "--model" if i + 1 < w.len() => { model = Some(w[i + 1].to_string()); i += 2; }
+            x => { name.push(x); i += 1; }
+        }
+    }
+    (name.join(" "), agent, model)
+}
+
 /// The claude accounts' usage cache (cc_usage): "cc3" → (5h %, 7d %, state, 5h reset, 7d reset).
 fn cc_usage(dev: &Value) -> HashMap<String, (i64, i64, String, i64, i64)> {
     let path = params::get("cc_usage");
@@ -2605,6 +2643,13 @@ mod tests {
         assert_eq!(near_names("主协调", &names), vec!["主协调 A", "主协调 B"]);
         assert_eq!(near_names("exterior", &names), vec!["exterior 开发"]);
         assert!(near_names("完全无关", &names).is_empty());
+    }
+    #[test]
+    fn open_options() {
+        assert_eq!(open_args("美工 新话题 --agent cc3 --model m1"), ("美工 新话题".into(), Some("cc3".into()), Some("m1".into())));
+        assert_eq!(open_args("话题 --model x"), ("话题".into(), None, Some("x".into())));
+        assert_eq!(open_args("只有名字"), ("只有名字".into(), None, None));
+        assert_eq!(open_args("名字 --agent"), ("名字 --agent".into(), None, None), "a dangling option stays in the name");
     }
     #[test]
     fn relay_models() {
