@@ -212,9 +212,10 @@ impl Lanes {
             let t = tid.to_string();
             std::thread::spawn(move || for (n, job) in rx {
                 let u = t.clone();
-                let urgent = move || owed(|o| o.urgent.get(&u).is_some_and(|m| *m >= n));
+                // a pinned topic's posts go first (P0), whatever they are; the others' are P1 once hurried, else P2
+                let prio = move || if is_pinned(&u) { 0 } else if owed(|o| o.urgent.get(&u).is_some_and(|m| *m >= n)) { 1 } else { 2 };
                 // a job that panics must not take the topic's later messages with it, nor leave it running forever
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| brief::with_urgency(urgent, job)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| brief::with_priority(prio, job)));
                 if r.is_err() { store::log(&format!("sending to {t} panicked")); }
                 owed(|o| if let Some(n) = o.handed.get_mut(&t) { *n -= 1; });
             });
@@ -1487,6 +1488,7 @@ fn run(sessions: Sessions) {
         store::set_state("last_id", json!(last));
     }
     let mut refreshed = Instant::now();
+    mark_pinned(&sessions);
     let mut inbound = Inbound::default();
     // each device's relay, read right away (a relay model may be picked before the first refresh)
     for d in store::config()["devices"].as_array().cloned().unwrap_or_default() { std::thread::spawn(move || agents::refresh_relay(&d)); }
@@ -1529,34 +1531,37 @@ fn run(sessions: Sessions) {
             if !sessions.lock().unwrap().contains_key(&chat) { refresh(&sessions); refreshed = Instant::now(); }
             let text = strip_bot_mention(m["text"].as_str().unwrap_or(""));
             let from_user = brief::from_user(m);
-            // asked before taking the sessions: it may wait for a send under way
-            if !from_user && (mine(&own, &chat, id) || copy_seen(&chat, &text)) { continue; }
-            let to_name = {
-                let ss = sessions.lock().unwrap();
-                let Some(s) = ss.get(&chat) else { continue };
-                if s.deleted { continue; }
-                if !from_user {
-                    let names: Vec<&str> = ss.values().map(|t| t.name.as_str()).collect();
-                    if relayed_from(&text, &s.name, &names).is_none() { continue; }
-                }
-                s.name.clone()
-            };
+            if sessions.lock().unwrap().get(&chat).is_none_or(|s| s.deleted) { continue; }
             if from_user {
                 let c = chat.clone();
                 std::thread::spawn(move || { let _ = brief::tg_post("/api/react", json!({"chat": c, "id": id, "emoji": params::get("ack_emoji")}), true); });
-            } else if let Some((who, body)) = relay_split(&text) {
-                store::append("messages.jsonl", &json!({"time": store::now(), "from": who.trim(), "to": to_name, "text": body.chars().take(500).collect::<String>()}));
             }
-            store::note_set(&chat, "turn_resent", Value::Null);
-            // (wait_msg, a cut-off turn waiting for its device, is cleared when the next turn starts: if this
-            // message cannot start either, both wait)
-            // someone talked: an idle compaction may happen again after this turn
-            store::note_set(&chat, "idle_compact_wait", Value::Null);
             // each topic takes its messages in its own thread, in order: fetching an attachment, or a device that
             // is slow to start an agent, holds up only that topic, never the whole group's mail
             let media = (from_user && m["media"]["url"].is_string()).then(|| m["media"].clone());
             let (s2, o2, t2, c2) = (sessions.clone(), own.clone(), tx.clone(), chat.clone());
             inbound.push(&chat, move || {
+                if !from_user {
+                    // asked here, in the topic's own thread: it may wait for a send under way (up to OWN_WAIT), and
+                    // under a rate limit hundreds of those, asked in the main loop, held up the user's messages
+                    // for a quarter of an hour (12-01)
+                    if mine(&o2, &c2, id) || copy_seen(&c2, &text) { return; }
+                    let to_name = {
+                        let ss = s2.lock().unwrap();
+                        let Some(s) = ss.get(&c2) else { return };
+                        let names: Vec<&str> = ss.values().map(|t| t.name.as_str()).collect();
+                        if relayed_from(&text, &s.name, &names).is_none() { return; }
+                        s.name.clone()
+                    };
+                    if let Some((who, body)) = relay_split(&text) {
+                        store::append("messages.jsonl", &json!({"time": store::now(), "from": who.trim(), "to": to_name, "text": body.chars().take(500).collect::<String>()}));
+                    }
+                }
+                store::note_set(&c2, "turn_resent", Value::Null);
+                // (wait_msg, a cut-off turn waiting for its device, is cleared when the next turn starts: if this
+                // message cannot start either, both wait)
+                // someone talked: an idle compaction may happen again after this turn
+                store::note_set(&c2, "idle_compact_wait", Value::Null);
                 let text = match media { Some(md) => with_file(&s2, &c2, id, &md, &text), None => text };
                 handle(&s2, &o2, &t2, &c2, &text, if from_user { Src::User } else { Src::Other });
             });
@@ -2066,7 +2071,18 @@ fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
 /// Topics with a role (topic_roles: the coordinators, the recorder, and so on) are pinned like the global topic, so
 /// they stay at the top of the group. Only topics that exist are pinned (brief would create a missing one); each once
 /// per run, and again when one is renamed or newly given a role.
+/// The pinned topics (the global topic and those with a role): their messages go before everyone else's, both ways.
+static PINNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+fn is_pinned(tid: &str) -> bool { PINNED.lock().unwrap().as_ref().is_some_and(|p| p.contains(tid)) }
+fn mark_pinned(sessions: &Sessions) {
+    let mut want: HashSet<String> = crate::prompt::roles().into_iter().map(|(t, _)| t).collect();
+    want.insert(params::get("global_topic"));
+    let tids = sessions.lock().unwrap().values().filter(|s| !s.deleted && want.contains(&s.name)).map(|s| s.tid.clone()).collect();
+    *PINNED.lock().unwrap() = Some(tids);
+}
+
 fn ensure_pins(sessions: &Sessions) {
+    mark_pinned(sessions);
     static DONE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     let names: HashSet<String> = sessions.lock().unwrap().values().filter(|s| !s.deleted).map(|s| s.name.clone()).collect();
     let want: Vec<String> = crate::prompt::roles().into_iter().map(|(t, _)| t).filter(|t| names.contains(t)).collect();
