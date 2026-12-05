@@ -65,8 +65,8 @@ fn dispatch_next(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str) {
     std::thread::spawn(move || handle(&sessions, &own, &tx, &chat, &msg, Src::Queued(user)));
 }
 
-/// How long a background turn the user cut short has to stop before his message goes to it anyway.
-const PREEMPT_WAIT: Duration = Duration::from_secs(20);
+/// How long a turn the user cut short has to stop before its process is ended (agy's is ended at once).
+const PREEMPT_WAIT: Duration = Duration::from_secs(3);
 /// Relayed messages handed to their topics, in order per topic.
 static RELAY_IN: Mutex<Option<Inbound>> = Mutex::new(None);
 /// The Telegram copies of relayed messages, in order per topic. Their own lines, not the topics' senders (Lanes):
@@ -2338,36 +2338,48 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
         }
         if let Some((p, _)) = &transfer { say = Some(p.clone()); }
         // an ordinary message (not a command): the user's go first. While a turn runs, the others wait in the queue;
-        // the user's own follow his running turn as before, or cut a background turn short: that turn's messages
-        // go back to the queue, right after his
+        // the user's own cut any running turn short and go in at once
         if plain && !matches!(src, Src::Queued(_)) {
             let user = src.user();
             // held (being moved to another account): it waits, and goes once the move is done
             if s.hold && !s.pending { queue_add(chat, msg, user); say = None; }
             else if s.pending && s.agent.is_some() {
-                // he wrote again while his first message waits for the background turn to stop: it joins the queue
-                if user && !s.user && queue_get(chat).first().is_some_and(|e| e.1) { queue_add(chat, msg, true); say = None; }
-                else if user && !s.user {
+                // he wrote again while the turn he cut short is still stopping: it joins the queue, behind his first
+                if user && store::note(chat)["cutting"] == true { queue_add(chat, msg, true); say = None; }
+                else if user {
+                    // the user's message cuts any running turn short (Yao 12-04: his message always goes in at once).
+                    // A background turn's messages go back to the queue, right after his; his own cut-off turn is
+                    // already in the session, like Esc, and is not repeated
                     let cut: Vec<String> = store::note(chat)["turn_msgs"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)).collect();
                     store::note_set(chat, "turn_msgs", Value::Null);
                     store::note_set(chat, "turn_msg", Value::Null);
+                    store::note_set(chat, "cutting", json!(true));
                     let mut q = queue_get(chat);
                     let at = q.iter().position(|e| !e.1).unwrap_or(q.len());
                     q.insert(at, (msg.to_string(), true));
-                    for (i, m) in cut.iter().enumerate() { q.insert(at + 1 + i, (text::resumed_after_user(m), false)); }
+                    if !s.user { for (i, m) in cut.iter().enumerate() { q.insert(at + 1 + i, (text::resumed_after_user(m), false)); } }
                     queue_set(chat, &q);
-                    store::log(&format!("{}: the user cuts a background turn short", s.name));
-                    if let Some(a) = s.agent.as_mut() { a.stop(); }
+                    store::log(&format!("{}: the user cuts a {} turn short", s.name, if s.user { "running" } else { "background" }));
                     say = None;
+                    if cur_kind == Some(Kind::Agy) {
+                        // agy does not stop on session/cancel (12-04, twice): its process is ended at once, and a new
+                        // one resumes the session with his message
+                        if let Some(a) = s.agent.as_mut() { a.kill(); }
+                        s.agent = None; s.gen += 1; s.pending = false;
+                        set_status(chat, st::STOPPED);
+                        kick = true;
+                    } else {
+                    if let Some(a) = s.agent.as_mut() { a.stop(); }
                     // an agent that does not stop: its process is ended; the queue goes on with a new one, which
-                    // resumes the session (never pushed into the background turn still running)
+                    // resumes the session (never pushed into the turn still running)
                     let (sessions, own, tx, chat, gen) = (sessions.clone(), own.clone(), tx.clone(), chat.to_string(), s.gen);
                     std::thread::spawn(move || {
                         std::thread::sleep(PREEMPT_WAIT);
                         let ended = {
                             let mut ss = sessions.lock().unwrap();
                             match ss.get_mut(&chat) {
-                                Some(s) if s.pending && s.gen == gen => {
+                                // still the cut-off turn: his own (started from the queue) has cleared "cutting"
+                                Some(s) if s.pending && s.gen == gen && store::note(&chat)["cutting"] == true => {
                                     if let Some(a) = s.agent.as_mut() { a.kill(); }
                                     s.agent = None; s.gen += 1; s.pending = false;
                                     true
@@ -2376,12 +2388,13 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                             }
                         };
                         if ended {
-                            store::log(&format!("{chat}: the background turn did not stop; its process is ended"));
+                            store::log(&format!("{chat}: the cut-off turn did not stop; its process is ended"));
                             set_status(&chat, st::STOPPED);
                             dispatch_next(&sessions, &own, &tx, &chat);
                         }
                     });
-                } else if !user || !s.user {
+                    }
+                } else {
                     queue_add(chat, msg, user);
                     say = None;
                 }
@@ -2404,6 +2417,8 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                 if !s.pending {
                     s.user = src.user();
                     store::note_set(chat, "turn_user", json!(s.user));
+                    // a new turn: any cut-off one is over
+                    store::note_set(chat, "cutting", Value::Null);
                     // a turn that starts carries on the session, the cut-off turn in it: what waited for the device
                     // need not be repeated (cleared only now: a message whose start fails keeps it, keep_if_away)
                     store::note_set(chat, "wait_msg", Value::Null);
