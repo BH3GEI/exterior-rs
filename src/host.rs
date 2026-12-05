@@ -37,6 +37,10 @@ fn known_hosts_opt(path: &str) -> String {
     if p.contains(char::is_whitespace) { format!("UserKnownHostsFile=\"{p}\"") } else { format!("UserKnownHostsFile={p}") }
 }
 
+/// Shared ssh connections per device (see ssh_opts), and the one the next session takes.
+const CM_POOL: usize = 6;
+static CM_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn ssh_opts(keys: bool) -> Vec<String> {
     let kh = known_hosts_opt(&crate::store::path("known_hosts"));
     let auth: &[&str] = if keys { &["-o", "BatchMode=yes"] }
@@ -45,10 +49,13 @@ fn ssh_opts(keys: bool) -> Vec<String> {
     v.extend(auth);
     v.extend(["-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=20"]);
     let mut v: Vec<String> = v.into_iter().map(String::from).collect();
-    // every agent, file read and start text over one connection per device: an ssh server may take only so many
-    // connections (LazyCat's terminal-core, the Mac's: about 34; each running agent held one, and new ones were refused)
+    // agents, file reads and start texts share a few connections per device: an ssh server may take only so many
+    // connections (LazyCat's terminal-core, the Mac's: about 34; each running agent held one, and new ones were refused),
+    // and only so many sessions on one connection (12-01, 12-05: "Session open refused by peer" once some 10 agents
+    // ran on the one shared connection). Each new session takes the next of CM_POOL connections in turn
     if !cfg!(windows) {
-        v.extend(["-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/exterior-cm-%C", "-o", "ControlPersist=600"].map(String::from));
+        let k = CM_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % CM_POOL;
+        v.extend(["-o".into(), "ControlMaster=auto".into(), "-o".into(), format!("ControlPath=/tmp/exterior-cm-%C-{k}"), "-o".into(), "ControlPersist=600".into()]);
     }
     v
 }
@@ -451,9 +458,14 @@ mod tests {
         // with a password (Lazycat): the same options as always
         let kh = format!("UserKnownHostsFile={}", crate::store::path("known_hosts"));
         if !kh.contains(' ') && !cfg!(windows) {
-            assert_eq!(super::ssh_opts(false), ["-o", "StrictHostKeyChecking=accept-new", "-o", &kh, "-o", "PubkeyAuthentication=no",
-                "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=20",
-                "-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/exterior-cm-%C", "-o", "ControlPersist=600"]);
+            let o = super::ssh_opts(false);
+            assert_eq!(o[..12], ["-o", "StrictHostKeyChecking=accept-new", "-o", &kh, "-o", "PubkeyAuthentication=no",
+                "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=20"]);
+            assert_eq!((o[13].as_str(), o[17].as_str()), ("ControlMaster=auto", "ControlPersist=600"));
+            // sessions spread over the pool's connections in turn
+            let paths: std::collections::HashSet<String> = (0..super::CM_POOL).map(|_| super::ssh_opts(false)[15].clone()).collect();
+            assert_eq!(paths.len(), super::CM_POOL);
+            assert!(paths.iter().all(|p| p.starts_with("ControlPath=/tmp/exterior-cm-%C-")), "{paths:?}");
         }
     }
 

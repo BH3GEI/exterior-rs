@@ -65,7 +65,7 @@ fn dispatch_next(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str) {
     std::thread::spawn(move || handle(&sessions, &own, &tx, &chat, &msg, Src::Queued(user)));
 }
 
-/// How long a turn the user cut short has to stop before its process is ended (agy's is ended at once).
+/// How long a turn the user cut short has to stop before its process is ended.
 const PREEMPT_WAIT: Duration = Duration::from_secs(3);
 /// Relayed messages handed to their topics, in order per topic.
 static RELAY_IN: Mutex<Option<Inbound>> = Mutex::new(None);
@@ -2361,14 +2361,8 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                     queue_set(chat, &q);
                     store::log(&format!("{}: the user cuts a {} turn short", s.name, if s.user { "running" } else { "background" }));
                     say = None;
-                    if cur_kind == Some(Kind::Agy) {
-                        // agy does not stop on session/cancel (12-04, twice): its process is ended at once, and a new
-                        // one resumes the session with his message
-                        if let Some(a) = s.agent.as_mut() { a.kill(); }
-                        s.agent = None; s.gen += 1; s.pending = false;
-                        set_status(chat, st::STOPPED);
-                        kick = true;
-                    } else {
+                    // every agent is asked to stop (agy answers session/cancel at once, 12-05 test); one that has not
+                    // stopped within PREEMPT_WAIT is ended
                     if let Some(a) = s.agent.as_mut() { a.stop(); }
                     // an agent that does not stop: its process is ended; the queue goes on with a new one, which
                     // resumes the session (never pushed into the turn still running)
@@ -2393,7 +2387,6 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                             dispatch_next(&sessions, &own, &tx, &chat);
                         }
                     });
-                    }
                 } else {
                     queue_add(chat, msg, user);
                     say = None;
