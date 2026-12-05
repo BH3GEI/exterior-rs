@@ -1597,10 +1597,13 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
     // the copy below is a sh script
     if crate::host::is_local(&dev) && cfg!(windows) { failed(text::ACCOUNT_SWITCH_WINDOWS); return; }
     if let Some(id) = &sid {
-        let dir = |name: &str| params::get("claude_dir").replace("{name}", name);
-        let script = format!("f=$(ls {src}/projects/*/{id}.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] || {{ echo 'no record of {id} under {src}'; exit 3; }}; \
+        let agy = store::agent(&dev, to).and_then(|r| Kind::parse(r["kind"].as_str().unwrap_or(""))) == Some(Kind::Agy);
+        let script = if agy { agy_copy_script(&params::get("agy_dir"), from, to, id) } else {
+            let dir = |name: &str| params::get("claude_dir").replace("{name}", name);
+            format!("f=$(ls {src}/projects/*/{id}.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] || {{ echo 'no record of {id} under {src}'; exit 3; }}; \
              d={dst}/projects/$(basename \"$(dirname \"$f\")\"); mkdir -p \"$d\" && cp \"$f\" \"$d/\" && {{ [ ! -d \"${{f%.jsonl}}\" ] || cp -R \"${{f%.jsonl}}\" \"$d/\"; }}",
-             src = dir(from), dst = dir(to));
+             src = dir(from), dst = dir(to))
+        };
         match crate::host::run(&dev, &script, 60) {
             Ok(_) => {}
             // no record yet (refused at its very first request): the new account simply starts afresh
@@ -1624,8 +1627,18 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
     }
 }
 
+/// The sh script that copies an agy conversation from one account's data directory to another's (agy_dir): its
+/// database, its brain folder and its annotations; a conversation lives only in the account that held it.
+fn agy_copy_script(pattern: &str, from: &str, to: &str, id: &str) -> String {
+    let (src, dst) = (pattern.replace("{name}", from), pattern.replace("{name}", to));
+    format!("[ -f {src}/conversations/{id}.db ] || {{ echo 'no record of {id} under {src}'; exit 3; }}; \
+             mkdir -p {dst}/conversations {dst}/brain {dst}/annotations && cp {src}/conversations/{id}.db* {dst}/conversations/ && \
+             {{ [ ! -d {src}/brain/{id} ] || {{ rm -rf {dst}/brain/{id} && cp -R {src}/brain/{id} {dst}/brain/; }}; }} && \
+             {{ [ ! -f {src}/annotations/{id}.pbtxt ] || cp {src}/annotations/{id}.pbtxt {dst}/annotations/; }}")
+}
+
 /// The topic's account or agent ran out of quota: on to the next one of its fallback list that has quota left
-/// (see pick_fallback). Claude to claude keeps the session (switch_account); to another kind of agent, the context
+/// (see pick_fallback). Claude to claude and agy to agy keep the session (switch_account); to another kind of agent, the context
 /// is handed over as with /exterior_agent. None left: the warning, with the earliest reset and the accounts as
 /// buttons.
 fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &str, why: &str, user: bool) {
@@ -1646,7 +1659,8 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
             store::log(&format!("{chat}: {acct} out of quota, moving to {to}"));
             let kind = |a: &str| store::agent(&dev, a).and_then(|r| Kind::parse(r["kind"].as_str().unwrap_or("")));
             let cur_kind = kind(acct).or_else(|| n["agent"].as_str().and_then(kind));
-            if cur_kind == Some(Kind::Claude) && kind(&to) == Some(Kind::Claude) {
+            // claude to claude, agy to agy: the conversation is copied to the new account and goes on there
+            if cur_kind.is_some_and(|k| matches!(k, Kind::Claude | Kind::Agy)) && kind(&to) == cur_kind {
                 {
                     let mut ss = sessions.lock().unwrap();
                     if let Some(s) = ss.get_mut(chat) { if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); } s.agent = None; s.gen += 1; s.pending = false; }
@@ -2236,6 +2250,20 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                     store::note_set(chat, "last_error", Value::Null);
                     store::log(&format!("{}: {cur} -> {want} (same program, session kept; {})", s.name, carried.join(", ")));
                     reply = Some(text::switched_same(&want, &if carried.is_empty() { String::new() } else { format!("，沿用{}", carried.join("、")) }));
+                }
+                // another account of the same agent (cc1 and cc2, agy1 and agy2): the conversation is copied over and goes on
+                Some(w) if n["session"].is_string() && cur_kind.is_some_and(|k| matches!(k, Kind::Claude | Kind::Agy))
+                        && Kind::parse(w["kind"].as_str().unwrap_or("")) == cur_kind => {
+                    let from = n["resolved"].as_str().unwrap_or(&cur).to_string();
+                    if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); }
+                    s.agent = None; s.gen += 1; s.pending = false;
+                    store::note_set(chat, "agent", json!(want));
+                    store::note_set(chat, "last_error", Value::Null);
+                    set_status(chat, st::STOPPED);
+                    store::log(&format!("{}: {cur} -> {want} (same agent, conversation copied)", s.name));
+                    let (own, sessions, tx, chat, d, want) = (own.clone(), sessions.clone(), tx.clone(), chat.to_string(), dev.clone(), want.clone());
+                    let sid = n["session"].as_str().map(String::from);
+                    std::thread::spawn(move || switch_account(&sessions, &own, &tx, &chat, d, &from, &want, sid));
                 }
                 Some(_) => {
                     let old_session = n["session"].as_str().map(String::from);
@@ -3080,6 +3108,22 @@ mod lane_tests {
         wait(&|| handed("tgbot:ok") == 0 && of(&got, "tgbot:ok").iter().any(|m| m == "好了"));
         assert!(of(&got, "tgbot:ok").iter().any(|m| m == "好了"), "{:?}", of(&got, "tgbot:ok"));
         assert!(store::note("tgbot:ok")["status_msg"].is_null());
+    }
+
+    #[test]
+    fn agy_conversation_copied_between_accounts() {
+        let base = std::env::temp_dir().join(format!("exterior-agy-copy-{}", std::process::id()));
+        let a = base.join("agy1/conversations"); std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(base.join("agy1/brain/c1")).unwrap();
+        std::fs::write(a.join("c1.db"), "x").unwrap(); std::fs::write(a.join("c1.db-wal"), "y").unwrap();
+        std::fs::write(base.join("agy1/brain/c1/note"), "z").unwrap();
+        let pat = format!("{}/{{name}}", base.display());
+        let run = |id: &str| std::process::Command::new("sh").arg("-c").arg(agy_copy_script(&pat, "agy1", "agy2", id)).output().unwrap();
+        assert!(run("c1").status.success());
+        for f in ["agy2/conversations/c1.db", "agy2/conversations/c1.db-wal", "agy2/brain/c1/note"] { assert!(base.join(f).is_file(), "{f}"); }
+        let o = run("c2");
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("no record of c2"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

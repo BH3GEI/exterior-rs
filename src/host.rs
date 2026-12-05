@@ -150,13 +150,18 @@ pub fn agent(dev: &Value, dir: &str, env: &[(&str, String)], command: &str, args
         c.env("EXTERIOR_ARGS", serde_json::to_string(args).unwrap_or_default());
         return c;
     }
+    line(dev, &agent_script(dir, env, command, args))
+}
+
+/// The shell line of an agent command (see `agent`): what ssh runs on the device, or the hub in tmux there.
+pub fn agent_script(dir: &str, env: &[(&str, String)], command: &str, args: &[String]) -> String {
     let mut inner = command.to_string();
     for a in args { inner.push(' '); inner.push_str(&quote(a)); }
     let mut s = format!("mkdir -p {d} && cd {d} && exec env", d = quote(dir));
     // PATH is put in front of the device's own, not instead of it
     for (k, v) in env { if *k == "PATH" { s.push_str(&format!(" PATH={}:\"$PATH\"", quote(v))); } else { s.push_str(&format!(" {k}={}", quote(v))); } }
     s.push_str(&format!(" \"${{SHELL:-/bin/sh}}\" -ic {}", quote(&inner)));
-    line(dev, &s)
+    s
 }
 
 // ---- running and waiting ----

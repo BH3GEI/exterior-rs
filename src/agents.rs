@@ -2,7 +2,7 @@
 //! and which protocol it speaks (claude: stream-json; pi: rpc; codex: app-server). Each stays running for the session.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Stdio};
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -197,10 +197,21 @@ pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "
 
 type Pending = Arc<Mutex<HashMap<String, Sender<Value>>>>;
 
+/// Where the agent's input goes: its process's stdin, or the device's hub (see hub.rs).
+type Stdin = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+/// The agent's process: started here (ssh, or the agent itself on this machine), or under the device's hub in tmux.
+enum Proc { Local(Child), Hub(crate::hub::Handle) }
+
+impl Proc {
+    fn wait(&mut self) { if let Proc::Local(c) = self { let _ = c.wait(); } }
+    fn kill(&mut self) { match self { Proc::Local(c) => crate::host::kill(c), Proc::Hub(h) => h.kill() } }
+}
+
 pub struct Agent {
     pub kind: Kind,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
-    child: Arc<Mutex<Option<Child>>>,
+    stdin: Stdin,
+    child: Arc<Mutex<Option<Proc>>>,
     spec: Spec,
     tx: Sender<Ev>,
     busy: Arc<Mutex<bool>>,
@@ -236,7 +247,7 @@ fn agent_env() -> Vec<(String, String)> {
 fn refs(e: &[(String, String)]) -> Vec<(&str, String)> { e.iter().map(|(k, v)| (k.as_str(), v.clone())).collect() }
 
 /// stderr: remember the last lines (for error messages) and notice "→ cc6" style picks.
-fn watch_stderr(err: std::process::ChildStderr, tx: Sender<Ev>, tid: String, gen: u64, last: Arc<Mutex<String>>) {
+fn watch_stderr(err: impl std::io::Read + Send + 'static, tx: Sender<Ev>, tid: String, gen: u64, last: Arc<Mutex<String>>) {
     // everything the process writes to stderr is shown too, gathered into one folded step every couple of seconds
     let pend = Arc::new(Mutex::new(String::new()));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -268,7 +279,7 @@ fn watch_stderr(err: std::process::ChildStderr, tx: Sender<Ev>, tid: String, gen
     });
 }
 
-fn put(stdin: &Arc<Mutex<Option<ChildStdin>>>, v: &Value) -> Result<(), String> {
+fn put(stdin: &Stdin, v: &Value) -> Result<(), String> {
     let mut g = stdin.lock().unwrap();
     let s = g.as_mut().ok_or(text::NOT_RUNNING)?;
     writeln!(s, "{v}").and_then(|_| s.flush()).map_err(|e| e.to_string())
@@ -289,7 +300,7 @@ pub struct Choice { pub value: String, pub label: String, pub provider: Option<S
 #[derive(Clone)]
 pub struct Ctl {
     pub kind: Kind,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    stdin: Stdin,
     pending: Pending,
     next: Arc<std::sync::atomic::AtomicU64>,
     info: Arc<Mutex<Value>>,
@@ -315,17 +326,31 @@ impl Agent {
         Ok(a)
     }
 
-    fn spawn(&mut self, args: Vec<String>) -> Result<(std::process::ChildStdout, Arc<Mutex<String>>), String> {
+    fn spawn(&mut self, args: Vec<String>) -> Result<(Box<dyn std::io::Read + Send>, Arc<Mutex<String>>), String> {
         let mut e = env(&self.spec);
         e.extend(self.extra_env.clone());
+        let last = Arc::new(Mutex::new(String::new()));
+        // a remote device: in tmux under its hub (no limit on how many run at once; ssh dropping does not end it);
+        // where the hub cannot run, directly over ssh
+        if crate::hub::wanted(&self.spec.dev) {
+            let script = crate::host::agent_script(&self.spec.dir, &refs(&e), &self.spec.command, &args);
+            match crate::hub::start(&self.spec.dev, &self.spec.tid, &script) {
+                Ok((input, out, err, h)) => {
+                    *self.stdin.lock().unwrap() = Some(Box::new(input));
+                    watch_stderr(err, self.tx.clone(), self.spec.tid.clone(), self.spec.gen, last.clone());
+                    *self.child.lock().unwrap() = Some(Proc::Hub(h));
+                    return Ok((Box::new(out), last));
+                }
+                Err(e) => crate::store::log(&format!("{}: hub not used ({}), direct ssh", self.spec.tid, last_lines(&e))),
+            }
+        }
         let mut c = crate::host::agent(&self.spec.dev, &self.spec.dir, &refs(&e), &self.spec.command, &args);
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        *self.stdin.lock().unwrap() = child.stdin.take();
+        *self.stdin.lock().unwrap() = child.stdin.take().map(|w| Box::new(w) as Box<dyn Write + Send>);
         let out = child.stdout.take().unwrap();
-        let last = Arc::new(Mutex::new(String::new()));
         watch_stderr(child.stderr.take().unwrap(), self.tx.clone(), self.spec.tid.clone(), self.spec.gen, last.clone());
-        *self.child.lock().unwrap() = Some(child);
-        Ok((out, last))
+        *self.child.lock().unwrap() = Some(Proc::Local(child));
+        Ok((Box::new(out), last))
     }
 
     pub fn ctl(&self) -> Ctl {
@@ -368,7 +393,7 @@ impl Agent {
         let quiet = silent.clone();
         std::thread::spawn(move || {
             read_claude(out, tx.clone(), tid.clone(), gen, busy, pending, info, interrupted, quiet);
-            if let Some(mut c) = child.lock().unwrap().take() { let _ = c.wait(); }
+            if let Some(mut c) = child.lock().unwrap().take() { c.wait(); }
             let why = last.lock().unwrap().clone();
             let _ = tx.send(Ev::Exited { tid, gen, why });
         });
@@ -393,7 +418,7 @@ impl Agent {
         let stdin = self.stdin.clone();
         std::thread::spawn(move || {
             read_pi(out, tx.clone(), tid.clone(), gen, busy, pending, stdin);
-            if let Some(mut c) = child.lock().unwrap().take() { let _ = c.wait(); }
+            if let Some(mut c) = child.lock().unwrap().take() { c.wait(); }
             let why = last.lock().unwrap().clone();
             let _ = tx.send(Ev::Exited { tid, gen, why });
         });
@@ -521,7 +546,7 @@ impl Agent {
                     m => { let _ = tx.send(Ev::Step { tid: tid.clone(), gen, title: text::event_title(m), body: pretty(&p) }); }
                 }
             }
-            if let Some(mut c) = child.lock().unwrap().take() { let _ = c.wait(); }
+            if let Some(mut c) = child.lock().unwrap().take() { c.wait(); }
             let why = last.lock().unwrap().clone();
             let _ = tx.send(Ev::Exited { tid, gen, why });
         });
@@ -568,7 +593,7 @@ impl Agent {
         let (stdin, queue, thread, model, info, spec) = (self.stdin.clone(), self.queue.clone(), self.thread.clone(), self.model.clone(), self.info.clone(), self.spec.clone());
         std::thread::spawn(move || {
             read_agy(out, &spec, &tx, gen, &busy, &pending, &stdin, &queue, &thread, &model, &info);
-            if let Some(mut c) = child.lock().unwrap().take() { let _ = c.wait(); }
+            if let Some(mut c) = child.lock().unwrap().take() { c.wait(); }
             let why = last.lock().unwrap().clone();
             let _ = tx.send(Ev::Exited { tid, gen, why });
         });
@@ -667,7 +692,7 @@ impl Agent {
 
     pub fn kill(&mut self) {
         *self.stdin.lock().unwrap() = None;
-        if let Some(c) = self.child.lock().unwrap().as_mut() { crate::host::kill(c); }
+        if let Some(c) = self.child.lock().unwrap().as_mut() { c.kill(); }
     }
 
 }
@@ -1100,7 +1125,7 @@ fn agy_keep(info: &Arc<Mutex<Value>>, model: &Arc<Mutex<Option<String>>>, res: &
 
 /// agy's output (ACP: answers to our requests, its own requests, session/update notifications) as events.
 #[allow(clippy::too_many_arguments)]
-fn read_agy(out: impl std::io::Read, spec: &Spec, tx: &Sender<Ev>, gen: u64, busy: &Arc<Mutex<bool>>, pending: &Pending, stdin: &Arc<Mutex<Option<ChildStdin>>>,
+fn read_agy(out: impl std::io::Read, spec: &Spec, tx: &Sender<Ev>, gen: u64, busy: &Arc<Mutex<bool>>, pending: &Pending, stdin: &Stdin,
             queue: &Arc<Mutex<Vec<String>>>, thread: &Arc<Mutex<Option<String>>>, model: &Arc<Mutex<Option<String>>>, info: &Arc<Mutex<Value>>) {
     let tid = spec.tid.clone();
     let (mut reply, mut thought) = (String::new(), String::new());
@@ -1197,7 +1222,7 @@ fn read_agy(out: impl std::io::Read, spec: &Spec, tx: &Sender<Ev>, gen: u64, bus
 }
 
 /// pi's output (rpc), one JSON line after another, as events.
-fn read_pi(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, busy: Arc<Mutex<bool>>, pending: Pending, stdin: Arc<Mutex<Option<ChildStdin>>>) {
+fn read_pi(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, busy: Arc<Mutex<bool>>, pending: Pending, stdin: Stdin) {
     let mut last_text: Option<String> = None;
     let mut last_err: Option<String> = None;
     // what this run used so far, per model; reported when the run ends

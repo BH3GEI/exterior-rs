@@ -32,6 +32,8 @@ pub const PARAMS: &[Param] = &[
     Param { key: "wait_hours", label: "agent 中断后，最多等设备恢复多少小时再自动续上", default: "24" },
     Param { key: "claude_dir", label: "claude 各账号的配置目录（{name} 为账号名，如 cc3）", default: "~/.claude-{name}" },
     Param { key: "cc_usage", label: "claude 各账号用量缓存文件（每行：编号 5小时% 7天% 状态）", default: "~/.agents/cc-usage.cache" },
+    Param { key: "agent_tmux", label: "远程设备上的 agent 在 tmux 里运行（1 开，0 关）：exterior 经一条 ssh 会话交给设备上的 hub，同时运行的数量不受 ssh 连接和会话数限制，ssh 断开时 agent 不停；设备上没有 python3 或 tmux 时自动改为直接 ssh", default: "1" },
+    Param { key: "agy_dir", label: "agy 各账号的数据目录（{name} 为 agent 名，如 agy2）；换号时把会话从旧账号拷到新账号，以便续接", default: "~/.{name}-home/.gemini/antigravity-cli" },
     Param { key: "idle_hours", label: "会话空闲多少小时后关闭进程", default: "2" },
     Param { key: "pause_ms", label: "agent 停顿多久算说完一段（毫秒）", default: "2000" },
     Param { key: "merge_s", label: "同一话题多少秒内说的话合并成一条发送", default: "10" },

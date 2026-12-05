@@ -4,6 +4,7 @@ mod brief;
 mod crypt;
 mod daemon;
 mod host;
+mod hub;
 mod infra;
 mod params;
 mod prompt;
