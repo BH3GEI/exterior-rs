@@ -1627,6 +1627,14 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
     }
 }
 
+/// A numbered account whose data directory exterior knows (claude_dir, agy_dir): cc1…, agy1…; not the pickers cc0,
+/// agy0 (they run whichever account they pick) and not plain `claude` (its own ~/.claude). 12-06: cc5 → claude copied
+/// Scriba's conversation to ~/.claude-claude, and claude found none.
+fn account_name(kind: Kind, name: &str) -> bool {
+    let pre = match kind { Kind::Claude => "cc", Kind::Agy => "agy", _ => return false };
+    name.strip_prefix(pre).is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) && d.parse::<u32>().is_ok_and(|n| n > 0))
+}
+
 /// The sh script that copies an agy conversation from one account's data directory to another's (agy_dir): its
 /// database, its brain folder and its annotations; a conversation lives only in the account that held it.
 fn agy_copy_script(pattern: &str, from: &str, to: &str, id: &str) -> String {
@@ -1660,7 +1668,8 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
             let kind = |a: &str| store::agent(&dev, a).and_then(|r| Kind::parse(r["kind"].as_str().unwrap_or("")));
             let cur_kind = kind(acct).or_else(|| n["agent"].as_str().and_then(kind));
             // claude to claude, agy to agy: the conversation is copied to the new account and goes on there
-            if cur_kind.is_some_and(|k| matches!(k, Kind::Claude | Kind::Agy)) && kind(&to) == cur_kind {
+            if cur_kind.is_some_and(|k| matches!(k, Kind::Claude | Kind::Agy)) && kind(&to) == cur_kind
+                    && (cur_kind == Some(Kind::Claude) || cur_kind.is_some_and(|k| account_name(k, acct) && account_name(k, &to))) {
                 {
                     let mut ss = sessions.lock().unwrap();
                     if let Some(s) = ss.get_mut(chat) { if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); } s.agent = None; s.gen += 1; s.pending = false; }
@@ -2253,7 +2262,8 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
                 }
                 // another account of the same agent (cc1 and cc2, agy1 and agy2): the conversation is copied over and goes on
                 Some(w) if n["session"].is_string() && cur_kind.is_some_and(|k| matches!(k, Kind::Claude | Kind::Agy))
-                        && Kind::parse(w["kind"].as_str().unwrap_or("")) == cur_kind => {
+                        && Kind::parse(w["kind"].as_str().unwrap_or("")) == cur_kind
+                        && cur_kind.is_some_and(|k| account_name(k, n["resolved"].as_str().unwrap_or(&cur)) && account_name(k, &want)) => {
                     let from = n["resolved"].as_str().unwrap_or(&cur).to_string();
                     if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); }
                     s.agent = None; s.gen += 1; s.pending = false;
@@ -3108,6 +3118,12 @@ mod lane_tests {
         wait(&|| handed("tgbot:ok") == 0 && of(&got, "tgbot:ok").iter().any(|m| m == "好了"));
         assert!(of(&got, "tgbot:ok").iter().any(|m| m == "好了"), "{:?}", of(&got, "tgbot:ok"));
         assert!(store::note("tgbot:ok")["status_msg"].is_null());
+    }
+
+    #[test]
+    fn account_names() {
+        assert!(account_name(Kind::Claude, "cc5") && account_name(Kind::Agy, "agy2"));
+        for n in ["claude", "cc0", "cc", "agy0", "cx1", "cc5x"] { assert!(!account_name(Kind::Claude, n) && !account_name(Kind::Agy, n), "{n}"); }
     }
 
     #[test]
