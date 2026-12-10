@@ -1470,17 +1470,27 @@ fn run(sessions: Sessions) {
     refresh(&sessions);
     { let (s, o, t) = (sessions.clone(), own.clone(), tx.clone()); std::thread::spawn(move || watcher(s, o, t)); }
     std::thread::spawn(tg_refresher);
-    for (tid, msg) in resend {
-        send(&own, &sessions, &tid, &text::sys(text::RESTART_RESEND));
-        let line = if msg.starts_with('/') { msg } else { text::resent(&msg) };
-        handle(&sessions, &own, &tx, &tid, &line, Src::Queued(store::note(&tid)["turn_user"] == true));
-        store::note_set(&tid, "turn_resent", json!(true));
-    }
-    // messages that were waiting for a turn that a restart ended: the next goes now
-    for n in store::notes() {
-        let Some(t) = n["topic"].as_str() else { continue };
-        // (a resent turn makes the topic busy, and dispatch_next leaves it alone; one whose start failed does not)
-        if n["queue"].is_array() && n["deleted"] != true { dispatch_next(&sessions, &own, &tx, t); }
+    // the cut-off turns start again one by one, the pinned topics first: a dozen agents starting at once (each
+    // loading its whole conversation, fetching its model list) crowded out the network (12-10: agy got no model
+    // list, "unknown model key"). Then the messages that were waiting for a turn that a restart ended
+    mark_pinned(&sessions);
+    resend.sort_by_key(|(tid, _)| !is_pinned(tid));
+    {
+        let (sessions, own, tx) = (sessions.clone(), own.clone(), tx.clone());
+        std::thread::spawn(move || {
+            for (i, (tid, msg)) in resend.into_iter().enumerate() {
+                if i > 0 { std::thread::sleep(params::secs("resume_gap_s")); }
+                send(&own, &sessions, &tid, &text::sys(text::RESTART_RESEND));
+                let line = if msg.starts_with('/') { msg } else { text::resent(&msg) };
+                handle(&sessions, &own, &tx, &tid, &line, Src::Queued(store::note(&tid)["turn_user"] == true));
+                store::note_set(&tid, "turn_resent", json!(true));
+            }
+            for n in store::notes() {
+                let Some(t) = n["topic"].as_str() else { continue };
+                // (a resent turn makes the topic busy, and dispatch_next leaves it alone; one whose start failed does not)
+                if n["queue"].is_array() && n["deleted"] != true { dispatch_next(&sessions, &own, &tx, t); }
+            }
+        });
     }
     let mut last = store::state("last_id").as_u64().unwrap_or(0);
     if last == 0 {
@@ -2056,12 +2066,15 @@ fn keep_if_away(sessions: &Sessions, own: &Own, chat: &str, dev: &str, line: &st
 /// at a time, in the background.
 fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let waiting: Vec<Value> = store::notes().into_iter().filter(|n| n["wait_msg"].is_string() && n["deleted"] != true).collect();
+    let mut waiting: Vec<Value> = store::notes().into_iter().filter(|n| n["wait_msg"].is_string() && n["deleted"] != true).collect();
+    // one by one, the pinned topics first (see resume_gap_s)
+    waiting.sort_by_key(|n| !is_pinned(n["topic"].as_str().unwrap_or("")));
     if waiting.is_empty() || BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
     let (sessions, own, tx) = (sessions.clone(), own.clone(), tx.clone());
     std::thread::spawn(move || {
         let max = params::num("wait_hours") * 3600;
         let mut up: HashMap<String, bool> = HashMap::new();
+        let mut resent_any = false;
         for n in waiting {
             let tid = n["topic"].as_str().unwrap_or("").to_string();
             let msg = n["wait_msg"].as_str().unwrap_or("").to_string();
@@ -2079,6 +2092,11 @@ fn retry_waiting(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
             if store::note(&tid)["wait_msg"].as_str() != Some(msg.as_str()) { continue; }
             // what the topic still has to send (the notice that it is waiting, among others) goes first: next round
             if owes(&tid) { continue; }
+            if resent_any {
+                std::thread::sleep(params::secs("resume_gap_s"));
+                if store::note(&tid)["wait_msg"].as_str() != Some(msg.as_str()) { continue; }
+            }
+            resent_any = true;
             store::note_set(&tid, "wait_msg", Value::Null);
             store::log(&format!("{}: device back, resending", n["name"]));
             send(&own, &sessions, &tid, &text::sys(text::DEVICE_BACK));

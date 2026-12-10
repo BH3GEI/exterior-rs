@@ -1,4 +1,4 @@
-# exterior's hub on a remote device (see hub.rs): the agents run in tmux (own socket "exterior"), each with its stdin a
+# exterior's hub on a remote device (see hub.rs): the agents run in tmux (own sockets: new ones on "exterior2", older ones on "exterior"), each with its stdin a
 # fifo and its stdout and stderr files in ~/.exterior/run/<id>/; this script, on one ssh session, starts and ends them,
 # hands them their input and passes their output on as lines of JSON. When the ssh session ends the agents go on
 # running; the next hub picks them up where exterior left off (attach, with the offsets it got to).
@@ -16,14 +16,28 @@ def send(o):
         sys.stdout.flush()
 
 
-def tmux(*a):
-    return subprocess.run([TMUX, '-L', 'exterior'] + list(a), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+# new agents start on the first socket; sessions on the others (started by an earlier hub, e.g. under another login
+# path whose macOS permissions they inherit) are still found, attached and ended, and run on until they finish
+SOCKS = ('exterior2', 'exterior')
+
+
+def tmux(*a, sock=SOCKS[0]):
+    return subprocess.run([TMUX, '-L', sock] + list(a), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, universal_newlines=True)
 
 
 def live():
-    r = tmux('list-sessions', '-F', '#{session_name}')
-    return set(l[len(PRE):] for l in r.stdout.split() if l.startswith(PRE)) if r.returncode == 0 else set()
+    out = set()
+    for k in SOCKS:
+        r = tmux('list-sessions', '-F', '#{session_name}', sock=k)
+        if r.returncode == 0:
+            out |= set(l[len(PRE):] for l in r.stdout.split() if l.startswith(PRE))
+    return out
+
+
+def end_session(i):
+    for k in SOCKS:
+        tmux('kill-session', '-t', '=' + PRE + i, sock=k)
 
 
 def q(s):
@@ -64,7 +78,7 @@ def watch(i, off_out, off_err):
 
 def start(i, script):
     d = os.path.join(RUN, i)
-    tmux('kill-session', '-t', '=' + PRE + i)
+    end_session(i)
     shutil.rmtree(d, True)
     os.makedirs(d)
     os.mkfifo(d + '/in')
@@ -99,9 +113,9 @@ def descendants(root):
 
 def kill(i):
     # the agent and what it started (by pid, all under this session's pane), then the session
-    r = tmux('list-panes', '-t', '=' + PRE + i, '-F', '#{pane_pid}')
+    out = ''.join(tmux('list-panes', '-t', '=' + PRE + i, '-F', '#{pane_pid}', sock=k).stdout for k in SOCKS)
     pids = []
-    for l in r.stdout.split():
+    for l in out.split():
         if l.isdigit():
             pids += descendants(int(l))
     for p in reversed(pids):
@@ -109,7 +123,7 @@ def kill(i):
             os.kill(p, signal.SIGTERM)
         except OSError:
             pass
-    tmux('kill-session', '-t', '=' + PRE + i)
+    end_session(i)
 
     def later():
         time.sleep(3)

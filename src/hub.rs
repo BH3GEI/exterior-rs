@@ -269,7 +269,7 @@ mod tests {
         assert!(s.contains("two go") && !s.contains("one") && s.contains("\"exit\": 0"), "{s}");
         writeln!(i, r#"{{"op":"reap","keep":[]}}"#).unwrap();
         drop(i); let _ = p.wait();
-        let _ = std::process::Command::new("tmux").args(["-L", "exterior", "kill-server"]).env("TMUX_TMPDIR", &home).status();
+        for sock in ["exterior2", "exterior"] { let _ = std::process::Command::new("tmux").args(["-L", sock, "kill-server"]).env("TMUX_TMPDIR", &home).status(); }
         let _ = std::fs::remove_dir_all(&home);
     }
 }

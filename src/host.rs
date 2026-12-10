@@ -72,7 +72,10 @@ pub fn line(dev: &Value, script: &str) -> Command {
     let who = format!("{}@{}", dev["user"].as_str().unwrap_or(""), dev["host"].as_str().unwrap_or(""));
     if uses_keys(dev) {
         let mut c = Command::new("ssh");
-        c.args(["-p", &port]).args(ssh_opts(true)).arg(&who).arg(script);
+        c.args(["-p", &port]).args(ssh_opts(true));
+        // the device's own key file (kept with exterior's data, e.g. /lzcapp/var/ssh/…), else the user's default keys
+        if let Some(k) = dev["key"].as_str().filter(|k| !k.is_empty()) { c.args(["-i", k, "-o", "IdentitiesOnly=yes"]); }
+        c.arg(&who).arg(script);
         return c;
     }
     let mut c = Command::new("sshpass");
@@ -459,6 +462,12 @@ mod tests {
         let a = args(&c);
         assert!(a.contains(&"BatchMode=yes".to_string()) && !a.contains(&"PubkeyAuthentication=no".to_string()), "{a:?}");
         assert_eq!(&a[..2], ["-p", "2222"]);
+        assert_eq!(&a[a.len() - 2..], ["u@h", "echo hi"]);
+        assert!(!a.contains(&"IdentitiesOnly=yes".to_string()), "{a:?}");
+        // a device with its own key file: that key only
+        let a = args(&super::line(&json!({"host": "h", "user": "u", "port": 22, "key": "/lzcapp/var/ssh/k"}), "echo hi"));
+        let i = a.iter().position(|x| x == "-i").expect("-i");
+        assert_eq!(&a[i..i + 4], ["-i", "/lzcapp/var/ssh/k", "-o", "IdentitiesOnly=yes"]);
         assert_eq!(&a[a.len() - 2..], ["u@h", "echo hi"]);
         // with a password (Lazycat): the same options as always
         let kh = format!("UserKnownHostsFile={}", crate::store::path("known_hosts"));

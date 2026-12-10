@@ -30,6 +30,7 @@ pub const PARAMS: &[Param] = &[
     Param { key: "codex_sandbox", label: "codex 的沙箱模式（sandbox）", default: "danger-full-access" },
     Param { key: "ack_emoji", label: "收到消息时添加的回应表情", default: "👀" },
     Param { key: "wait_hours", label: "agent 中断后，最多等设备恢复多少小时再自动续上", default: "24" },
+    Param { key: "resume_gap_s", label: "exterior 重启或设备恢复后，自动续上的话题逐个启动，每两个之间隔多少秒（置顶话题先续）；避免十几个 agent 同时启动挤占网络", default: "8" },
     Param { key: "claude_dir", label: "claude 各账号的配置目录（{name} 为账号名，如 cc3）", default: "~/.claude-{name}" },
     Param { key: "cc_usage", label: "claude 各账号用量缓存文件（每行：编号 5小时% 7天% 状态）", default: "~/.agents/cc-usage.cache" },
     Param { key: "agent_tmux", label: "远程设备上的 agent 在 tmux 里运行（1 开，0 关）：exterior 经一条 ssh 会话交给设备上的 hub，同时运行的数量不受 ssh 连接和会话数限制，ssh 断开时 agent 不停；设备上没有 python3 或 tmux 时自动改为直接 ssh", default: "1" },
