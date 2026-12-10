@@ -1698,7 +1698,9 @@ fn move_device(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, old:
 fn copy_record(from: &Value, dest: &Value, id: &str, to: &str) -> Result<Vec<String>, String> {
     use std::process::Stdio;
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Ok(vec![]); }
-    let find = format!("cd \"$HOME\" && find .claude* .codex* .pi* .agy* -maxdepth 8 -name '*{id}*' -prune 2>/dev/null | head -20");
+    // no shell globs: zsh (the login shell on macOS) gives up on a pattern that matches nothing (12-10: no .pi* on intel)
+    let find = format!("cd \"$HOME\" && find . -maxdepth 1 \\( -name '.claude*' -o -name '.codex*' -o -name '.pi*' -o -name '.agy*' \\) -type d \
+                        -exec find {{}} -maxdepth 8 -name '*{id}*' -prune \\; 2>/dev/null | sed 's|^\\./||' | head -20");
     let found: Vec<String> = crate::host::run(from, &find, 60)?.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
     if found.is_empty() { return Ok(vec![]); }
     let list = found.iter().map(|f| crate::host::quote(f)).collect::<Vec<_>>().join(" ");
