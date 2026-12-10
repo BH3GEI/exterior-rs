@@ -224,7 +224,9 @@ pub fn install(dev: &Value) -> Result<(), String> {
     let root = root(dev);
     if root.is_empty() { return Err(text::NO_ROOT.into()); }
     let k = crate::brief::key();
-    if !k.is_empty() { host::write(dev, &format!("{root}/.brief-key"), &k, "600")?; }
+    // a device kept away from brief (no_brief, Yao 12-10: machines that were broken into): no key there, and an old one goes
+    if dev["no_brief"] == true { host::run(dev, &format!("rm -f {}", host::quote(&format!("{root}/.brief-key"))), 30)?; }
+    else if !k.is_empty() { host::write(dev, &format!("{root}/.brief-key"), &k, "600")?; }
     host::write(dev, &format!("{root}/.exterior-key"), &send_key(), "600")?;
     host::write(dev, &format!("{}/exterior", bin_dir(dev)), &send_script(dev), "755")?;
     if host::is_local(dev) && cfg!(windows) {

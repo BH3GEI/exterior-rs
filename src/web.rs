@@ -200,6 +200,7 @@ fn devices_page() -> String {
         let login = if crate::host::is_local(d) { "本机".to_string() } else if crate::host::uses_keys(d) {
             if key.is_empty() { "登录方式：密钥（容器默认）".into() } else { format!("登录方式：密钥 {}", esc(key)) }
         } else { "登录方式：密码".into() };
+        let nb = if d["no_brief"] == true { " checked" } else { "" };
         let default = if i == 0 { r#"<span class="mute">默认设备（新话题开在这里）</span>"#.to_string() } else {
             format!(r#"<form class="inline" method="post" action="/devices/default"><input type="hidden" name="i" value="{i}"><button title="挪到第一位，新话题开在这台设备上">设为默认</button></form>"#)
         };
@@ -207,7 +208,7 @@ fn devices_page() -> String {
 <div class="grid"><div><label class="mute">名称</label><br><input name="name" value="{}"></div><div><label class="mute">地址</label><br><input name="host" value="{}"></div>
 <div><label class="mute">端口</label><br><input name="port" value="{}"></div><div><label class="mute">用户</label><br><input name="user" value="{}"></div>
 <div><label class="mute">密码{}</label><br><input name="password" type="password" placeholder="{}" autocomplete="new-password">{}</div><div><label class="mute">密钥文件</label><br><input name="key" value="{}" placeholder="留空用默认密钥" size="30"></div><div><label class="mute">根目录</label><br><input name="root" value="{}"></div></div>
-<div class="row mute">{login}</div>
+<div class="row mute">{login}　<label><input type="checkbox" name="no_brief" value="1"{nb}> 不放 brief 密钥（这台设备上的 agent 读写不了微信和 Telegram）</label></div>
 <div class="row"><button class="primary">保存</button></form>
 <form class="inline" method="post" action="/devices/test"><input type="hidden" name="i" value="{i}"><button>测试连接</button></form>
 {default}
@@ -392,6 +393,7 @@ fn act(path: &str, f: std::collections::HashMap<String, String>) -> String {
             d["user"] = json!(g("user")); d["root"] = json!(g("root").trim_end_matches('/'));
             if !g("password").is_empty() { d["password"] = json!(crypt::seal(&g("password"))); }
             else if g("clear_pw") == "1" { if let Some(o) = d.as_object_mut() { o.remove("password"); } }
+            if g("no_brief") == "1" { d["no_brief"] = json!(true); } else if let Some(o) = d.as_object_mut() { o.remove("no_brief"); }
             if g("key").is_empty() { if let Some(o) = d.as_object_mut() { o.remove("key"); } } else { d["key"] = json!(g("key")); }
             if d["name"].as_str().unwrap_or("").is_empty() { return "/devices".into(); }
             match idx(&f, "i") { Some(i) => c["devices"][i] = d.clone(), None => c["devices"].as_array_mut().unwrap().push(d.clone()) }
