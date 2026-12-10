@@ -196,16 +196,27 @@ fn devices_page() -> String {
         let conn = &tests[format!("dev:{dn}")];
         if conn["running"] == true { testing = true; }
         let has_pw = d["password"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
+        let key = d["key"].as_str().unwrap_or("");
+        let login = if crate::host::is_local(d) { "本机".to_string() } else if crate::host::uses_keys(d) {
+            if key.is_empty() { "登录方式：密钥（容器默认）".into() } else { format!("登录方式：密钥 {}", esc(key)) }
+        } else { "登录方式：密码".into() };
+        let default = if i == 0 { r#"<span class="mute">默认设备（新话题开在这里）</span>"#.to_string() } else {
+            format!(r#"<form class="inline" method="post" action="/devices/default"><input type="hidden" name="i" value="{i}"><button title="挪到第一位，新话题开在这台设备上">设为默认</button></form>"#)
+        };
         body.push_str(&format!(r#"<div class="card"><form method="post" action="/devices/save"><input type="hidden" name="i" value="{i}">
 <div class="grid"><div><label class="mute">名称</label><br><input name="name" value="{}"></div><div><label class="mute">地址</label><br><input name="host" value="{}"></div>
 <div><label class="mute">端口</label><br><input name="port" value="{}"></div><div><label class="mute">用户</label><br><input name="user" value="{}"></div>
-<div><label class="mute">密码{}</label><br><input name="password" type="password" placeholder="{}" autocomplete="new-password"></div><div><label class="mute">根目录</label><br><input name="root" value="{}"></div></div>
+<div><label class="mute">密码{}</label><br><input name="password" type="password" placeholder="{}" autocomplete="new-password">{}</div><div><label class="mute">密钥文件</label><br><input name="key" value="{}" placeholder="留空用默认密钥" size="30"></div><div><label class="mute">根目录</label><br><input name="root" value="{}"></div></div>
+<div class="row mute">{login}</div>
 <div class="row"><button class="primary">保存</button></form>
 <form class="inline" method="post" action="/devices/test"><input type="hidden" name="i" value="{i}"><button>测试连接</button></form>
+{default}
 <form class="inline" method="post" action="/devices/delete" onsubmit="return confirm('删除设备「{}」？')"><input type="hidden" name="i" value="{i}"><button class="danger">删除</button></form>
 <span data-k="dev:{}">{}</span></div>"#,
             esc(dn), esc(d["host"].as_str().unwrap_or("")), d["port"].as_u64().unwrap_or(22), esc(d["user"].as_str().unwrap_or("")),
-            if has_pw { "（已加密保存）" } else { "" }, if has_pw { "如不修改请留空" } else { "" }, esc(d["root"].as_str().unwrap_or("")), esc(dn), esc(dn), result_cell(conn)));
+            if has_pw { "（已加密保存）" } else { "" }, if has_pw { "如不修改请留空" } else { "" },
+            if has_pw { r#"<br><label class="mute"><input type="checkbox" name="clear_pw" value="1"> 清空密码</label>"# } else { "" },
+            esc(key), esc(d["root"].as_str().unwrap_or("")), esc(dn), esc(dn), result_cell(conn)));
         body.push_str(&format!("<h2>Agent{}</h2><div class=\"row\"><form class=\"inline\" method=\"post\" action=\"/agents/testall\"><input type=\"hidden\" name=\"i\" value=\"{i}\"><button>全部测试</button></form><span class=\"mute\">依次测试本设备上的所有 agent</span></div><table><tr><th>名称</th><th>启动命令</th><th>类型</th><th title=\"额度用完时依次尝试的 agent，逗号分隔\">Fallback</th><th></th><th>测试结果</th></tr>", if i == 0 { "（第一行为新话题的默认 agent）" } else { "" }, i = i));
         for (j, a) in d["agents"].as_array().into_iter().flatten().enumerate() {
             let an = a["name"].as_str().unwrap_or("");
@@ -226,10 +237,10 @@ fn devices_page() -> String {
             Kind::ALL.iter().map(|k| format!("<option value=\"{}\">{}</option>", k.name(), k.label())).collect::<String>()));
     }
     body.push_str(r#"<h2>添加设备</h2><div class="card"><form method="post" action="/devices/save"><input type="hidden" name="i" value="new">
-<div class="row mute">地址填 local 表示运行 exterior 的这台机器（agent 在本机启动，不经过 SSH）。远程设备通过 SSH 登录：填了密码时用 sshpass 输入密码；没有填密码，或本机没有 sshpass（Windows，以及未安装 sshpass 的 Mac 和 Linux）时，用本机用户自己的 SSH 密钥登录，需事先把公钥加入设备的 authorized_keys。远程设备须为 Linux 或 macOS。</div>
+<div class="row mute">地址填 local 表示运行 exterior 的这台机器（agent 在本机启动，不经过 SSH）。远程设备通过 SSH 登录：填了密码时用 sshpass 输入密码；没有填密码，或本机没有 sshpass（Windows，以及未安装 sshpass 的 Mac 和 Linux）时，用本机用户自己的 SSH 密钥登录，需事先把公钥加入设备的 authorized_keys；填了密钥文件（exterior 能读到的路径）时只用这把密钥。远程设备须为 Linux 或 macOS。</div>
 <div class="grid"><div><label class="mute">名称</label><br><input name="name"></div><div><label class="mute">地址</label><br><input name="host" placeholder="local 表示本机"></div>
 <div><label class="mute">端口</label><br><input name="port" value="22"></div><div><label class="mute">用户</label><br><input name="user"></div>
-<div><label class="mute">密码</label><br><input name="password" type="password" autocomplete="new-password"></div><div><label class="mute">根目录</label><br><input name="root"></div></div>
+<div><label class="mute">密码</label><br><input name="password" type="password" autocomplete="new-password"></div><div><label class="mute">密钥文件</label><br><input name="key" placeholder="留空用默认密钥" size="30"></div><div><label class="mute">根目录</label><br><input name="root"></div></div>
 <div class="row"><button class="primary">添加</button></div></form></div>"#);
     page("/devices", "设备", &body, testing)
 }
@@ -380,12 +391,19 @@ fn act(path: &str, f: std::collections::HashMap<String, String>) -> String {
             d["name"] = json!(g("name")); d["host"] = json!(g("host")); d["port"] = json!(g("port").parse::<u64>().unwrap_or(22));
             d["user"] = json!(g("user")); d["root"] = json!(g("root").trim_end_matches('/'));
             if !g("password").is_empty() { d["password"] = json!(crypt::seal(&g("password"))); }
+            else if g("clear_pw") == "1" { if let Some(o) = d.as_object_mut() { o.remove("password"); } }
+            if g("key").is_empty() { if let Some(o) = d.as_object_mut() { o.remove("key"); } } else { d["key"] = json!(g("key")); }
             if d["name"].as_str().unwrap_or("").is_empty() { return "/devices".into(); }
             match idx(&f, "i") { Some(i) => c["devices"][i] = d.clone(), None => c["devices"].as_array_mut().unwrap().push(d.clone()) }
             store::set_config(&c);
             if !old_name.is_empty() && old_name != d["name"].as_str().unwrap_or("") {
                 for n in store::notes() { if n["device"] == old_name.as_str() { store::note_set(n["topic"].as_str().unwrap_or(""), "device", d["name"].clone()); } }
             }
+            "/devices".into()
+        }
+        // the default device: the first one (new topics start there)
+        "/devices/default" => {
+            if let Some(i) = idx(&f, "i") { if let Some(a) = c["devices"].as_array_mut() { if i < a.len() { let d = a.remove(i); a.insert(0, d); } } store::set_config(&c); }
             "/devices".into()
         }
         "/devices/delete" => {

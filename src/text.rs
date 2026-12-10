@@ -355,7 +355,7 @@ pub fn stuck_exited(name: &str, m: u64, why: &str) -> String {
     format!("话题「{name}」的 agent 在回合中途退出，{m} 分钟了还没续上{}。exterior 会在设备恢复后自动重发那条消息；一直不恢复的话需要人看一下。", if why.is_empty() { String::new() } else { format!("（{why}）") })
 }
 pub const SEND_STILL_RUNNING: &str = "这条请求还在处理中（exterior 已收到，不会重复发送），请不要再发一次";
-pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> [--agent <agent>] [--model <模型>] | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> <agent> | exterior topic model <话题名> <模型>";
+pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> [--agent <agent>] [--model <模型>] [--device <设备>] | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> [设备/]<agent> | exterior topic model <话题名> <模型>";
 pub fn topic_exists(t: &str) -> String { format!("已有话题「{t}」，没有再开；换个名字，或用 exterior send {t} <任务> 交给它。") }
 pub fn topic_busy(t: &str) -> String { format!("「{t}」正在执行回合，没有切换；等它这一轮结束后再试。") }
 pub fn topic_agent_set(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}，上下文正在转交。") }
@@ -397,6 +397,17 @@ pub fn relay_unknown(m: &str) -> String { format!("还没读到本设备的 rela
 pub fn relay_model_busy(m: &str) -> String { format!("正在执行回合，没有切到 {m}；等这一轮结束后再切。") }
 pub fn fast_set(on: bool) -> String { if on { "本话题 Fast 模式已开（service tier fast），从下一轮起生效。".into() } else { "本话题 Fast 模式已关（default）。".into() } }
 pub fn fast_usage(a: &str) -> String { format!("不认识「{a}」：/fast on 或 /fast off（不带参数是切换）") }
+/// /exterior_agent 设备/agent: the topic is being moved to another device.
+pub fn moving_device(from: &str, to: &str, want: &str) -> String { format!("正在把本话题从设备「{from}」搬到「{to}」，交给 {want}：先复制原会话的记录，期间的新消息排队，搬完按顺序发。文件夹里的文件不搬。") }
+/// The first message to the agent a topic was moved to on another device: the conversation as a switch hands it over,
+/// and where the topic was.
+pub fn device_handoff(resume: &str, dev: &str, dir: &str, to: &str, copied: Option<&[String]>) -> String {
+    let rec = match copied {
+        Some(f) => format!("该会话的记录已从「{dev}」复制到本设备的 {to}/ 下（{}），请读这份副本。", f.join("、")),
+        None => format!("该会话的记录没能复制过来（原设备上没找到，或原设备不在线），只能按本话题已有的内容继续。"),
+    };
+    format!("{resume}\n\n（本话题刚从设备「{dev}」搬到这台设备。上面是原来的会话，在「{dev}」上，原文件夹是「{dev}」的 {dir}，文件没有搬过来。{rec}）")
+}
 pub fn transferring(want: &str) -> String { format!("正在将上下文转交给 {want}。") }
 pub fn no_such_command(head: &str) -> String { format!("不存在命令 /{head}。") }
 pub fn say_failed(e: &str) -> String { sys_warn(&format!("无法将消息交给 agent：{e}")) }

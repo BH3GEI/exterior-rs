@@ -672,10 +672,12 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
         // agents, else nothing is opened), and M is its topic model, as `topic model` would set it. Without them: the
         // settings new_topic_agent / new_topic_model; with neither, the device's first agent and no model
         "open" => {
-            let (name, want_agent, want_model) = open_args(name)?;
+            let (name, want_agent, want_model, want_dev) = open_args(name)?;
             if name.is_empty() { return Err(text::TOPIC_USAGE.into()); }
-            let (agent, model) = open_pick(want_agent, want_model, &params::get("new_topic_agent"), &params::get("new_topic_model"));
-            let defdev = store::default_device().ok_or(text::NO_DEVICE)?;
+            let on_default = want_dev.as_deref().is_none_or(|d| store::default_device().is_some_and(|x| x["name"] == d));
+            // the settings' default agent and model belong to the default device
+            let (agent, model) = if on_default { open_pick(want_agent, want_model, &params::get("new_topic_agent"), &params::get("new_topic_model")) } else { (want_agent, want_model) };
+            let defdev = match &want_dev { Some(d) => store::device(d).ok_or_else(|| text::device_missing(d))?, None => store::default_device().ok_or(text::NO_DEVICE)? };
             if let Some(a) = &agent {
                 if store::agent(&defdev, a).is_none() { return Err(text::no_such_agent(a, &agent_names(defdev["name"].as_str().unwrap_or("")).join("、"))); }
             }
@@ -687,6 +689,18 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
             // first process starts on this agent and model, as the note says; no process is started here
             if !chat.is_empty() {
                 let claude = agent.as_deref().or(defdev["agents"][0]["name"].as_str()).and_then(|a| store::agent(&defdev, a)).is_some_and(|r| r["kind"] == "claude");
+                // on another device than the default: noted before anything starts it, with that device's first agent
+                if want_dev.is_some() && store::note(&chat)["session"].is_null() {
+                    store::note_set(&chat, "device", defdev["name"].clone());
+                    store::note_set(&chat, "dir", Value::Null);
+                    if agent.is_none() { store::note_set(&chat, "agent", defdev["agents"][0]["name"].clone()); }
+                    // the timed refresh may have taken it on already, on the default device
+                    if let Some(l) = LIVE.lock().unwrap().clone() {
+                        if let Some(t) = l.lock().unwrap().get_mut(&chat) {
+                            if t.agent.is_none() { t.dev = defdev["name"].as_str().unwrap_or("").to_string(); t.dir = dir_for(&t.dev, &chat, &t.name); store::note_set(&chat, "dir", json!(t.dir)); }
+                        }
+                    }
+                }
                 if open_note(&chat, agent.as_deref(), model.as_deref(), claude) {
                     store::log(&format!("open {name}: agent {}, model {}", agent.as_deref().unwrap_or("-"), model.as_deref().unwrap_or("-")));
                 }
@@ -707,8 +721,17 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
                 if s.pending || s.hold { return Err(text::topic_busy(&to)); }
                 s.tid.clone()
             };
-            let dev = store::note(&chat)["device"].as_str().and_then(store::device);
-            if dev.as_ref().and_then(|d| store::agent(d, want)).is_none() { return Err(text::no_such_agent(want, &agent_names(store::note(&chat)["device"].as_str().unwrap_or("")).join("、"))); }
+            let here = store::note(&chat)["device"].as_str().unwrap_or("").to_string();
+            // `设备/agent`: moved to that device (as /exterior_agent does)
+            if let Some((dn, a)) = want.split_once('/').map(|(d, a)| (d.trim(), a.trim())).filter(|(d, _)| *d != here) {
+                let d = store::device(dn).ok_or_else(|| text::device_missing(dn))?;
+                if store::agent(&d, a).is_none() { return Err(text::no_such_agent(a, &agent_names(dn).join("、"))); }
+                handle(&sessions, &own, &tx, &chat, &format!("/{OWN}agent {dn}/{a}"), Src::User);
+                return Ok(text::topic_agent_set(&to, &format!("{dn}/{a}")));
+            }
+            let want = want.split_once('/').map(|(_, a)| a.trim()).unwrap_or(want);
+            let dev = store::device(&here);
+            if dev.as_ref().and_then(|d| store::agent(d, want)).is_none() { return Err(text::no_such_agent(want, &agent_names(&here).join("、"))); }
             if store::note(&chat)["agent"].as_str() == Some(want) { return Ok(text::already_agent(want)); }
             let same = dev.as_ref().is_some_and(|d| {
                 let cmd = |n: &str| store::agent(d, n).and_then(|a| Some((a["kind"].clone(), a["command"].as_str()?.to_string())));
@@ -1637,6 +1660,62 @@ fn switch_account(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, d
     }
 }
 
+/// A topic moved to another device (`/exterior_agent 设备/agent`): the record of its conversation (files and folders
+/// named after the session id, under the agents' own directories) is copied from the old device to
+/// `<new folder>/.exterior-handoff/` (a tar stream through this machine; the old device keeps its copy), then the new
+/// agent is handed the conversation, as a switch on one device does, with where the topic was. No record (never
+/// answered, or the old device away): handed over all the same, saying so.
+fn move_device(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, old: Option<Value>, old_dir: &str, new: Value, new_dir: &str,
+               sid: Option<String>, prev: Option<String>, want: &str) {
+    let old_name = old.as_ref().and_then(|d| d["name"].as_str()).unwrap_or("?").to_string();
+    let to = format!("{new_dir}/.exterior-handoff");
+    let copied = match (&old, &sid) {
+        (Some(od), Some(id)) => match copy_record(od, &new, id, &to) {
+            Ok(files) if !files.is_empty() => Some(files),
+            Ok(_) => { store::log(&format!("{chat}: no record of {id} on {old_name}")); None }
+            Err(e) => { store::log(&format!("{chat}: copying the record of {id} from {old_name}: {e}")); None }
+        },
+        _ => None,
+    };
+    set_hold(sessions, chat, false);
+    match prev {
+        None => {
+            set_status(chat, st::NEW);
+            send(own, sessions, chat, &text::sys(&text::switched_agent(want)));
+            dispatch_next(sessions, own, tx, chat);
+        }
+        Some(p) => {
+            send(own, sessions, chat, &text::sys(&text::transferring(want)));
+            store::note_set(chat, "from", json!(format!("{old_name}:{p}")));
+            handle(sessions, own, tx, chat, &text::device_handoff(&p, &old_name, old_dir, &to, copied.as_deref()), Src::Queued(true));
+            if sessions.lock().unwrap().get(chat).is_some_and(|s| s.pending) { set_status(chat, st::MOVING); }
+        }
+    }
+}
+
+/// Copy what records a session on `from` (files or folders whose name has its id, under ~/.claude*, ~/.codex*, ~/.pi*,
+/// ~/.agy*) into `to` on `dest`, keeping their paths under the home folder. The names copied (empty: none found).
+fn copy_record(from: &Value, dest: &Value, id: &str, to: &str) -> Result<Vec<String>, String> {
+    use std::process::Stdio;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Ok(vec![]); }
+    let find = format!("cd \"$HOME\" && find .claude* .codex* .pi* .agy* -maxdepth 8 -name '*{id}*' -prune 2>/dev/null | head -20");
+    let found: Vec<String> = crate::host::run(from, &find, 60)?.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    if found.is_empty() { return Ok(vec![]); }
+    let list = found.iter().map(|f| crate::host::quote(f)).collect::<Vec<_>>().join(" ");
+    let mut src = crate::host::line(from, &format!("cd \"$HOME\" && tar cf - {list}"));
+    src.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut a = src.spawn().map_err(|e| e.to_string())?;
+    let out = a.stdout.take().ok_or("no pipe")?;
+    let mut dst = crate::host::line(dest, &format!("mkdir -p {t} && tar xf - -C {t}", t = crate::host::quote(to)));
+    dst.stdin(Stdio::from(out)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let b = dst.spawn().map_err(|e| e.to_string())?;
+    let r = crate::host::wait(b, 600);
+    let _ = crate::host::wait(a, 30);
+    let o = r?;
+    if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().to_string()); }
+    Ok(found)
+}
+
 /// A numbered account whose data directory exterior knows (claude_dir, agy_dir): cc1…, agy1…; not the pickers cc0,
 /// agy0 (they run whichever account they pick) and not plain `claude` (its own ~/.claude). 12-06: cc5 → claude copied
 /// Scriba's conversation to ~/.claude-claude, and claude found none.
@@ -1711,21 +1790,21 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
 
 /// "名字 --agent X --model M" → (name, agent, model); the options may come anywhere after the name's words. An option
 /// without its value (or followed by another option) is a usage error: nothing is opened.
-fn open_args(s: &str) -> Result<(String, Option<String>, Option<String>), String> {
+fn open_args(s: &str) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
     let w: Vec<&str> = s.split_whitespace().collect();
-    let (mut name, mut agent, mut model) = (vec![], None, None);
+    let (mut name, mut agent, mut model, mut device) = (vec![], None, None, None);
     let mut i = 0;
     while i < w.len() {
         match w[i] {
-            o @ ("--agent" | "--model") => {
+            o @ ("--agent" | "--model" | "--device") => {
                 let v = w.get(i + 1).filter(|v| !v.starts_with('-')).ok_or(text::TOPIC_USAGE)?.to_string();
-                if o == "--agent" { agent = Some(v); } else { model = Some(v); }
+                match o { "--agent" => agent = Some(v), "--model" => model = Some(v), _ => device = Some(v) }
                 i += 2;
             }
             x => { name.push(x); i += 1; }
         }
     }
-    Ok((name.join(" "), agent, model))
+    Ok((name.join(" "), agent, model, device))
 }
 
 /// A topic of this name that is still there.
@@ -2253,8 +2332,36 @@ fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str
             reply = Some(text::current_agent(&cur));
             let names: Vec<(String, String)> = agent_names(&s.dev).into_iter().filter(|n| *n != cur).map(|n| (n.clone(), format!("/{OWN}agent {n}"))).collect();
             reply_buttons = Some(buttons(in_rows(names, 4)));
+        } else if own_cmd == Some("agent") && arg.split_once('/').is_some_and(|(d, _)| d.trim() != s.dev) {
+            // `设备/agent`: the topic moves to another device (Yao 12-10). Its conversation's record is copied there in
+            // the background; the new agent gets it with where the topic was; the folder's files stay where they are
+            let (dn, want) = arg.split_once('/').map(|(d, a)| (d.trim().to_string(), a.trim().to_string())).unwrap_or_default();
+            match store::device(&dn) {
+                None => reply = Some(text::device_missing(&dn)),
+                Some(nd) if store::agent(&nd, &want).is_none() => reply = Some(text::no_such_agent(&want, &agent_names(&dn).join("、"))),
+                Some(nd) => {
+                    let sid = n["session"].as_str().map(String::from);
+                    let prev = sid.as_ref().and_then(|id| cur_kind.map(|k| agents::resume_line(k, n["resolved"].as_str().unwrap_or(&cur), id)));
+                    if let Some(a) = s.agent.as_mut() { a.stop(); a.kill(); }
+                    s.agent = None; s.gen += 1; s.pending = false; s.hold = true;
+                    let (old_dev, old_dir) = (s.dev.clone(), s.dir.clone());
+                    store::note_set(chat, "dir", Value::Null);
+                    let new_dir = dir_for(&dn, chat, &s.name);
+                    for (k, v) in [("device", json!(dn)), ("dir", json!(new_dir)), ("agent", json!(want)), ("model", Value::Null),
+                                   ("session", Value::Null), ("resolved", Value::Null), ("last_error", Value::Null), ("service_tier", Value::Null)] {
+                        store::note_set(chat, k, v);
+                    }
+                    s.dev = dn.clone(); s.dir = new_dir.clone();
+                    set_status(chat, st::STOPPED);
+                    store::log(&format!("{}: {old_dev}:{cur} -> {dn}:{want} (dir {new_dir}, prev {prev:?})", s.name));
+                    reply = Some(text::moving_device(&old_dev, &dn, &want));
+                    let (own, sessions, tx, chat, od) = (own.clone(), sessions.clone(), tx.clone(), chat.to_string(), dev.clone());
+                    std::thread::spawn(move || move_device(&sessions, &own, &tx, &chat, od, &old_dir, nd, &new_dir, sid, prev, &want));
+                }
+            }
         } else if own_cmd == Some("agent") {
-            let want = arg.clone();
+            // `本设备/agent` is the agent itself
+            let want = arg.split_once('/').map(|(_, a)| a.trim().to_string()).unwrap_or_else(|| arg.clone());
             match dev.as_ref().and_then(|d| store::agent(d, &want)) {
                 None => reply = Some(text::no_such_agent(&want, &agent_names(&s.dev).join("、"))),
                 Some(_) if want == cur => reply = Some(text::already_agent(&cur)),
@@ -2754,7 +2861,8 @@ mod tests {
     }
     #[test]
     fn open_options() {
-        let ok = |n: &str, a: Option<&str>, m: Option<&str>| Ok((n.to_string(), a.map(String::from), m.map(String::from)));
+        let ok = |n: &str, a: Option<&str>, m: Option<&str>| Ok((n.to_string(), a.map(String::from), m.map(String::from), None));
+        assert_eq!(open_args("话题 --device intel --agent claude"), Ok(("话题".to_string(), Some("claude".to_string()), None, Some("intel".to_string()))));
         assert_eq!(open_args("美工 新话题 --agent cc3 --model m1"), ok("美工 新话题", Some("cc3"), Some("m1")));
         assert_eq!(open_args("话题 --model x"), ok("话题", None, Some("x")));
         assert_eq!(open_args("只有名字"), ok("只有名字", None, None));
