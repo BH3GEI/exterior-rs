@@ -19,6 +19,8 @@ fn main() {
     // Windows: the agents exterior starts must not outlive it
     #[cfg(windows)]
     if let Err(e) = host::job::enter() { eprintln!("job object: {e}"); }
+    #[cfg(unix)]
+    reaper::split();
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(|s| s.as_str()) == Some("probe") { return probe(&a[2..]); }
     let addr = web::listen_addr(store::on_lazycat(), std::env::var("EXTERIOR_ADDR").ok().as_deref(), std::env::var("PORT").ok().as_deref());
@@ -104,5 +106,38 @@ mod term {
             crate::store::log(&format!("stopping ({left} topics still had output)"));
             std::process::exit(0);
         });
+    }
+}
+
+/// In the container exterior is process 1, and every orphan ends up its child: the ssh control masters that fork
+/// into the background leave their parents as zombies nobody waits for (1671 after 12 hours on 12-10). Process 1
+/// splits in two: the parent only waits for any child and passes stop signals on; the child is exterior.
+#[cfg(unix)]
+mod reaper {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+    extern "C" {
+        fn getpid() -> i32;
+        fn fork() -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    extern "C" fn pass_on(sig: i32) { let c = CHILD.load(Ordering::SeqCst); if c > 0 { unsafe { kill(c, sig); } } }
+    pub fn split() {
+        if unsafe { getpid() } != 1 { return; }
+        let child = unsafe { fork() };
+        if child <= 0 { return; } // the child (or fork failed: run as before)
+        CHILD.store(child, Ordering::SeqCst);
+        unsafe { signal(15, pass_on); signal(2, pass_on); signal(1, pass_on); }
+        loop {
+            let mut st = 0i32;
+            let p = unsafe { waitpid(-1, &mut st, 0) };
+            if p == child || (p < 0 && std::io::Error::last_os_error().raw_os_error() == Some(10)) {
+                // exit status, or 128 + the signal that ended it
+                let code = if st & 0x7f == 0 { (st >> 8) & 0xff } else { 128 + (st & 0x7f) };
+                std::process::exit(code);
+            }
+        }
     }
 }

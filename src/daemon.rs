@@ -350,6 +350,7 @@ fn post(sessions: &Sessions, chat: &str, path: &str, body: Value) -> Result<Valu
                 store::log(&format!("{path} {chat}: {c} {v}; may have been sent, not retried"));
                 return Err(text::FILE_MAYBE_SENT.into());
             }
+            Err((c, v)) if refused(c, &v) => { store::log(&format!("{path} {chat} refused by Telegram {c} {v}")); return Err(format!("{c} {v}")); }
             Err((c, v)) if c == 0 || c >= 500 => {
                 tries += 1;
                 if tries == 1 || tries % 20 == 0 { store::log(&format!("{path} {chat}: {c} {v}; retrying (attempt {tries})")); }
@@ -358,6 +359,13 @@ fn post(sessions: &Sessions, chat: &str, path: &str, body: Value) -> Result<Valu
             Err((c, v)) => { store::log(&format!("{path} {chat} failed {c} {v}")); return Err(format!("{c} {v}")); }
         }
     }
+}
+
+/// brief passed on a refusal from Telegram itself (502 telegram_error, "Bad Request: …" or "Forbidden: …"): the same
+/// request will be refused again, and posting it over and over eats the rate limit every other message needs.
+fn refused(c: u16, v: &Value) -> bool {
+    let m = v["message"].as_str().unwrap_or("");
+    c == 502 && v["error"] == "telegram_error" && (m.starts_with("Bad Request") || m.starts_with("Forbidden"))
 }
 
 /// A file brief may have sent although the post failed: brief received it (no answer after the upload began, or the
@@ -2765,6 +2773,15 @@ mod tests {
         assert!(!due_compact(&json!({"turn_end": 1000, "context": 150000, "status": "error"}), 9000, true, 50, 100000));
         // the compaction's own turn ended later, context still reported high: no second compaction without a message
         assert!(!due_compact(&json!({"turn_end": 5000, "context": 150000, "status": "idle", "idle_compacted": 1000, "idle_compact_wait": true}), 99999, true, 50, 100000));
+    }
+
+    #[test]
+    fn telegram_refusals_not_retried() {
+        assert!(refused(502, &json!({"error": "telegram_error", "message": "Bad Request: PHOTO_INVALID_DIMENSIONS"})));
+        assert!(refused(502, &json!({"error": "telegram_error", "message": "Forbidden: bot was blocked by the user"})));
+        assert!(!refused(502, &json!({"error": "telegram_error", "message": "Internal Server Error"})));
+        assert!(!refused(502, &json!({"error": "bad_gateway"})));
+        assert!(!refused(500, &json!({"error": "telegram_error", "message": "Bad Request: x"})));
     }
 
     #[test]
