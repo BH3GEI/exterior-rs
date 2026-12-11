@@ -407,19 +407,36 @@ fn deliver_p(own: &Own, sessions: &Sessions, chat: &str, msg: &str, user: bool) 
     brief::with_priority(move || p, || deliver(own, sessions, chat, msg))
 }
 
-/// Something the agent said, with the files it pointed to (`![说明](路径)`) sent in their places.
+/// Something the agent said, with the files it pointed to (`![说明](路径)`) sent in their places, and after it the
+/// finished files (pictures, documents…) its words name: the agent writes a path, the user gets the file. Steps
+/// (`<details>`) and exterior's own lines are not looked at; a named file that is not there stays just words.
 fn deliver(own: &Own, sessions: &Sessions, chat: &str, msg: &str) -> Option<u64> {
     let ps = text::pieces(msg);
-    if let [text::Piece::Text(t)] = ps.as_slice() { return send(own, sessions, chat, t); }
+    let named = if msg.starts_with('<') { vec![] } else { text::mentioned(msg) };
+    if let ([text::Piece::Text(t)], true) = (ps.as_slice(), named.is_empty()) { return send(own, sessions, chat, t); }
     let (dev, dir) = { let ss = sessions.lock().unwrap(); ss.get(chat).map(|s| (s.dev.clone(), s.dir.clone())).unwrap_or_default() };
     let mut id = None;
+    let mut sent: Vec<String> = vec![];
     for p in ps {
         match p {
             text::Piece::Text(t) => id = send(own, sessions, chat, &t),
-            text::Piece::File { alt, path } => if let Err(e) = send_file(own, sessions, chat, &dev, &dir, &alt, &path) {
-                store::log(&format!("file to {chat} failed: {path}: {e}"));
+            text::Piece::File { alt, path } => {
+                if let Err(e) = send_file(own, sessions, chat, &dev, &dir, &alt, &path) {
+                    store::log(&format!("file to {chat} failed: {path}: {e}"));
+                    send(own, sessions, chat, &if e == text::FILE_MAYBE_SENT { text::file_unsure(&path) } else { text::file_not_sent(&path, &e) });
+                }
+                sent.push(path);
+            }
+        }
+    }
+    for path in named.into_iter().filter(|p| !sent.contains(p)) {
+        match send_file(own, sessions, chat, &dev, &dir, "", &path) {
+            Ok(()) => {}
+            Err(e) if e == text::FILE_MISSING => {}
+            Err(e) => {
+                store::log(&format!("named file to {chat} failed: {path}: {e}"));
                 send(own, sessions, chat, &if e == text::FILE_MAYBE_SENT { text::file_unsure(&path) } else { text::file_not_sent(&path, &e) });
-            },
+            }
         }
     }
     id

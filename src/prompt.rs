@@ -159,6 +159,7 @@ rc=$?
 if [ $rc -eq 0 ] && [ -z "$out" ]; then echo 'exterior 没有回应（可能正在重启），这次没有生效，请稍后再试一次' >&2; exit 1; fi
 exit $rc"#);
     format!(r#"#!/bin/sh
+# exterior help [命令]：每条命令的说明（由 exterior 给出）。
 # exterior send <话题名> <内容>：经 exterior 给其他话题发消息，自动署名。内容里写 ![说明](路径) 可附图片或文件。
 # exterior watch <会话ID> / exterior unwatch <会话ID>：让 exterior 盯住一个会话（如微信群），新消息自动交给你。
 # exterior watch --all [来源]：盯某个来源（如 wechat）的全部会话，含以后新出现的；不写来源就是全部来源。exterior watch 或 --list：列出在盯什么。加 --batch 30m：本话题的新消息攒 30 分钟再交给你（off 恢复默认）；exterior watch --flush [话题]：把攒着的立刻交出。
@@ -167,7 +168,7 @@ exit $rc"#);
 # exterior draft <会话ID或名字> <内容>：写一条 brief 草稿等 Yao 处理；exterior draft list；exterior draft rm <编号>。
 # exterior schedule list / add <HH:MM> <话题名> <内容> / rm <编号>：每天定时发给某个话题的消息（旧金山时间）。
 # 由 exterior 安装，每次启动时覆盖。
-USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d]'
+USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
 usage() {{ echo "$USAGE" >&2; exit 2; }}
 # --help / -h anywhere: the usage, nothing sent
 # (send: only in place of the topic; what it sends may say --help)
@@ -178,6 +179,7 @@ case "$1" in
   watch) cmd=watch; shift; to="$*"; text= ;;
   unwatch) [ $# -ge 2 ] || usage; cmd=unwatch; shift; to="$*"; text= ;;
   usage) [ $# -le 2 ] || usage; cmd=usage; to=${{2:-}}; text= ;;
+  help) [ $# -le 2 ] || usage; cmd=help; to=${{2:-}}; text= ;;
   topic) [ $# -ge 3 ] || usage; cmd=topic; to=$2; shift 2; text="$*" ;;
   draft) [ $# -ge 2 ] || usage; cmd=draft; to=$2; shift 2; text="$*" ;;
   schedule) [ $# -ge 2 ] || usage; cmd=schedule; to=$2; shift 2; text="$*" ;;
@@ -193,7 +195,7 @@ fn send_ps1(dev: &Value) -> String {
     // with a byte order mark: Windows PowerShell reads a file without one in the local code page
     format!("\u{feff}{}", format!(r#"# exterior send <话题名> <内容>：经 exterior 给其他话题发消息，自动署名。内容里写 ![说明](路径) 可附图片或文件。
 # 由 exterior 安装，每次启动时覆盖。
-$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d]'
+$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
 $cmd = [string]$args[0]; $to = ''; $text = ''
 $help = if ($cmd -eq 'send') {{ $args.Count -ge 2 -and ($args[1] -eq '--help' -or $args[1] -eq '-h') }} else {{ [bool]($args | Where-Object {{ $_ -eq '--help' -or $_ -eq '-h' }}) }}
 if ($help) {{ [Console]::Out.WriteLine($usage); exit 0 }}
@@ -201,6 +203,7 @@ if ($cmd -eq 'send' -and $args.Count -ge 3) {{ $to = [string]$args[1]; $text = (
 elseif ($cmd -eq 'watch') {{ if ($args.Count -ge 2) {{ $to = ($args[1..($args.Count - 1)] | ForEach-Object {{ [string]$_ }}) -join ' ' }} }}
 elseif ($cmd -eq 'unwatch' -and $args.Count -ge 2) {{ $to = ($args[1..($args.Count - 1)] | ForEach-Object {{ [string]$_ }}) -join ' ' }}
 elseif ($cmd -eq 'usage' -and $args.Count -le 2) {{ if ($args.Count -eq 2) {{ $to = [string]$args[1] }} }}
+elseif ($cmd -eq 'help' -and $args.Count -le 2) {{ if ($args.Count -eq 2) {{ $to = [string]$args[1] }} }}
 elseif (($cmd -eq 'topic' -and $args.Count -ge 3) -or (($cmd -eq 'draft' -or $cmd -eq 'schedule') -and $args.Count -ge 2)) {{ $to = [string]$args[1]; if ($args.Count -ge 3) {{ $text = ($args[2..($args.Count - 1)] | ForEach-Object {{ [string]$_ }}) -join ' ' }} }}
 else {{ [Console]::Error.WriteLine($usage); exit 2 }}
 $key = (Get-Content -Raw -Encoding UTF8 -LiteralPath {key}).Trim()

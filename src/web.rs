@@ -539,6 +539,7 @@ fn respond(mut req: Request) {
                 let r = once(&g("rid"), || match g("cmd").as_str() {
                     "watch" => daemon::watch(&g("from"), &g("to"), true),
                     "unwatch" => daemon::watch(&g("from"), &g("to"), false),
+                    "help" => Ok(text::help(&g("to"))),
                     "usage" => crate::usage::span(&g("to")).map(crate::usage::report).ok_or_else(|| text::USAGE_SPAN.to_string()),
                     "topic" => daemon::topic_cmd(&g("to"), &g("text")),
                     "draft" => daemon::draft_cmd(&g("to"), &g("text")),

@@ -233,6 +233,93 @@ pub fn pieces(msg: &str) -> Vec<Piece> {
     out
 }
 
+/// Kinds of file the user is shown when an answer names them (Yao 12-10: a path in the answer shows up as the file).
+/// Only finished things: code, notes, logs and data are mentioned all the time and stay text.
+const SHOWN_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "svg", "pdf", "docx", "xlsx", "pptx", "html", "csv",
+                             "mp4", "mov", "mp3", "wav", "m4a", "ogg", "zip", "stl"];
+/// At most this many files go out with one message.
+const SHOWN_MAX: usize = 10;
+
+/// Files of the kinds above that a message names, in order, each once: in `inline code`, as a Markdown link
+/// target, as a `file://` link, or as a bare absolute path (`/…`, `~/…`). Not inside code blocks, not `![…](…)`
+/// (sent where they are), not web addresses. Relative paths count in code and links only.
+pub fn mentioned(msg: &str) -> Vec<String> {
+    fn pct(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) { out.push(h * 16 + l); i += 3; continue; }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    }
+    /// A candidate as written to a path, or None. `bare`: found in running text (only absolute paths).
+    fn clean(raw: &str, bare: bool) -> Option<String> {
+        const LEAD: &[char] = &['(', '（', '「', '『', '"', '\'', '“', '‘', '<', '[', '【'];
+        const TRAIL: &[char] = &['。', '，', '、', '；', '：', '）', ')', '」', '』', '"', '\'', '”', '’', '>', ']', '】', '.', ',', ';', ':', '!', '?', '！', '？'];
+        let mut p = raw.trim().trim_start_matches(LEAD).trim_end_matches(TRAIL).to_string();
+        if let Some(r) = p.strip_prefix("file://") { p = pct(r); }
+        else if p.contains("://") || p.starts_with("data:") { return None; }
+        // a line anchor (#L12, #L1-L2) is not part of the file's name
+        if let Some(i) = p.rfind("#L").filter(|&i| p[i + 2..].starts_with(|c: char| c.is_ascii_digit())) { p.truncate(i); }
+        let abs = p.starts_with('/') || p.starts_with("~/");
+        if (bare && !abs) || p.is_empty() || p.contains('\n') { return None; }
+        let name = p.rsplit('/').next().unwrap_or("");
+        let ext = name.rsplit_once('.').map(|(a, e)| (!a.is_empty()).then(|| e.to_ascii_lowercase())).flatten()?;
+        SHOWN_EXT.contains(&ext.as_str()).then_some(p)
+    }
+    let mut out: Vec<String> = vec![];
+    let mut push = |p: Option<String>| if let Some(p) = p { if !out.contains(&p) { out.push(p); } };
+    let mut fence: Option<usize> = None;
+    for line in msg.lines() {
+        let t = line.trim_start();
+        let ticks = t.chars().take_while(|c| *c == '`').count();
+        if let Some(n) = fence { if ticks >= n && t.trim_end().chars().all(|c| c == '`') { fence = None; } continue; }
+        if ticks >= 3 { fence = Some(ticks); continue; }
+        // inline code spans first; what is left is running text
+        let mut text = String::new();
+        for (i, part) in line.split('`').enumerate() {
+            if i % 2 == 1 { push(clean(part, false)); text.push(' '); } else { text.push_str(part); }
+        }
+        // Markdown links [..](target) — images ![..](..) are sent in their places already
+        let mut rest = text.as_str();
+        let mut plain = String::new();
+        while let Some(j) = rest.find("](") {
+            let close = rest[j + 2..].find(')').map(|k| j + 2 + k);
+            let Some(k) = close else { break };
+            let open = rest[..j].rfind('[');
+            let image = open.is_some_and(|o| o > 0 && rest.as_bytes()[o - 1] == b'!');
+            if !image { push(clean(rest[j + 2..k].trim_start_matches('<').trim_end_matches('>'), false)); }
+            plain.push_str(&rest[..open.unwrap_or(j)]);
+            plain.push(' ');
+            rest = &rest[k + 1..];
+        }
+        plain.push_str(rest);
+        for mut w in plain.split_whitespace() {
+            // a path may sit in Chinese text with no space: it starts at file://, ~/ or a / after a non-ASCII letter,
+            // and ends at Chinese punctuation
+            loop {
+                let start = w.find("file://").or_else(|| w.find("~/")).or_else(|| w.char_indices()
+                    .find(|&(i, c)| c == '/' && (i == 0 || !w[..i].chars().last().is_some_and(|p| p.is_ascii())))
+                    .map(|(i, _)| i));
+                let Some(i) = start else { break };
+                let end = w[i..].find(|c: char| "。，、；：！？）」』】".contains(c)).map_or(w.len(), |e| i + e);
+                push(clean(&w[i..end], true));
+                if end >= w.len() { break; }
+                w = &w[end..];
+                w = &w[w.chars().next().map_or(0, |c| c.len_utf8())..];
+            }
+        }
+    }
+    out.truncate(SHOWN_MAX);
+    out
+}
+
 pub const STOPPED_SUFFIX: &str = "本回合已停止。";
 pub const CUT_SUFFIX: &str = "输出中断。";
 pub const DONE_EMPTY: &str = "本回合已完成，没有文字输出。";
@@ -355,6 +442,43 @@ pub fn stuck_exited(name: &str, m: u64, why: &str) -> String {
     format!("话题「{name}」的 agent 在回合中途退出，{m} 分钟了还没续上{}。exterior 会在设备恢复后自动重发那条消息；一直不恢复的话需要人看一下。", if why.is_empty() { String::new() } else { format!("（{why}）") })
 }
 pub const SEND_STILL_RUNNING: &str = "这条请求还在处理中（exterior 已收到，不会重复发送），请不要再发一次";
+/// `exterior help [命令]`: what each command is for and how to use it (Yao 12-10: the start text only says this exists).
+const HELP: &[(&str, &str)] = &[
+    ("send", "exterior send <话题名> <内容>
+  给另一个话题发消息，对方的 agent 会收到。exterior 自动署名（「本话题名 → 内容」），内容开头不要再写自己的名字。
+  内容里写 ![说明](文件路径) 可以附文件（路径不存在时原样当文字发）。话题名也可以写 brief 的会话 ID（如 tg:me）。
+  例：exterior send Polaris Ab 任务完成，报告在 /path/report.pdf"),
+    ("topic", "exterior topic open <话题名> [--agent <agent>] [--model <模型>] [--device <设备>]
+  开一个新话题交给另一个 agent，返回它的 chat。不指定时用默认 agent、默认模型、默认设备；重活难活显式指定 cc 或 cx。
+  派任务：1. topic open 开话题；2. exterior send <话题名> <任务>，写清背景、要求、交付物，并要求对方完成后用 exterior send <你的话题名> <结果> 回报；3. 对方回报完成后 topic close。
+  不要用 subagent（Agent 工具、Workflow 等），也不要自己在后台起 agent（claude -p、codex exec、nohup 脚本等），要别的 agent 干活一律开话题。
+exterior topic close <话题名或 tgbot:编号>：关闭话题。
+exterior topic agent <话题名> [设备/]<agent>：给话题换 agent（写设备名就搬到那台设备），上下文会转交。
+exterior topic model <话题名> <模型>：给话题换模型。"),
+    ("draft", "exterior draft <会话ID或名字> <内容>：给微信或 Telegram 的某个会话写一条草稿，等 Yao 在 brief 页面确认后才发出。
+exterior draft list：列出草稿。exterior draft rm <编号>：撤回。"),
+    ("watch", "exterior watch <会话ID或名字>：盯住一个会话（如微信群），有新消息时攒成一批交给你（以「群名 → …」开头），没有新消息不打扰。
+  名字是群名或私聊备注名，重名时会列出候选，改用会话 ID（见 brief 的 /api/chats，微信群以 @chatroom 结尾）。
+exterior watch --all [来源]：盯某个来源（如 wechat）的全部会话，含以后新出现的；开着时 unwatch <会话ID> 可排除单个。
+exterior watch 或 --list：列出在盯什么。加 --batch 30m：新消息攒 30 分钟再交给你（--batch off 恢复默认）。
+exterior watch --flush [话题]：把攒着的立刻交出。
+exterior unwatch <会话ID或名字 | --all [来源]>：不再盯。
+  不要自己写轮询脚本或定时任务。"),
+    ("schedule", "exterior schedule add <HH:MM> <话题名> <内容>：每天到点（旧金山时间）把内容交给该话题。
+exterior schedule list：带编号列出全部。exterior schedule rm <编号>：删除。
+  不要用 cron、launchd 或会话内的定时工具。"),
+    ("usage", "exterior usage [5h|24h|7d]：各订阅当前的额度窗口，以及这段时间各话题、各订阅用了多少。"),
+];
+
+pub fn help(cmd: &str) -> String {
+    let names = HELP.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("、");
+    let cmd = match cmd.trim() { "unwatch" => "watch", c => c };
+    if cmd.is_empty() {
+        return format!("exterior 命令（exterior help <命令> 只看一条：{names}）\n\n{}", HELP.iter().map(|(_, t)| *t).collect::<Vec<_>>().join("\n\n"));
+    }
+    HELP.iter().find(|(n, _)| *n == cmd).map(|(_, t)| t.to_string()).unwrap_or_else(|| format!("没有命令「{cmd}」。有：{names}"))
+}
+
 pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> [--agent <agent>] [--model <模型>] [--device <设备>] | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> [设备/]<agent> | exterior topic model <话题名> <模型>";
 pub fn topic_exists(t: &str) -> String { format!("已有话题「{t}」，没有再开；换个名字，或用 exterior send {t} <任务> 交给它。") }
 pub fn topic_busy(t: &str) -> String { format!("「{t}」正在执行回合，没有切换；等它这一轮结束后再试。") }
@@ -578,3 +702,30 @@ pub const SAMPLE_TOPIC: &str = "示例话题";
 pub const SAMPLE_TID: &str = "tgbot:编号";
 
 pub const USAGE_SPAN: &str = "时间范围写成 5h、24h、7d 这样（数字加 m、h 或 d）";
+
+#[cfg(test)]
+mod mention_tests {
+    use super::{help, mentioned};
+
+    #[test]
+    fn named_files() {
+        let m = mentioned("图在 /Users/yao/a b/x.png 和 `/Users/yao/Polaris Aa/files/图 1.png`，报告见（/tmp/r.pdf）。\n\
+                           源码 /Users/yao/src/main.rs、笔记 `NOTES.md`、网页 https://a.com/x/y.png 都不发。\n\
+                           链接 [报告](file:///Users/yao/a%20b/r.pdf#L3) 和 [相对](out/c.jpg)，已发的 ![图](/tmp/s.png) 不重复。\n\
+                           中文紧贴路径：结果在/tmp/z.svg。重复：/tmp/r.pdf\n\
+                           ```\n/tmp/in-code.png\n```\n~/Desktop/d.PNG");
+        assert_eq!(m, vec!["/Users/yao/Polaris Aa/files/图 1.png", "/tmp/r.pdf", "/Users/yao/a b/r.pdf", "out/c.jpg", "/tmp/z.svg", "~/Desktop/d.PNG"]);
+    }
+
+    #[test]
+    fn no_paths() {
+        assert!(mentioned("版本 0.9.57，3/5 完成，/model 切换，a/b.png 是相对的").is_empty());
+    }
+
+    #[test]
+    fn help_text() {
+        assert!(help("").contains("exterior topic open"));
+        assert!(help("unwatch").starts_with("exterior watch"));
+        assert!(help("nope").starts_with("没有命令"));
+    }
+}
