@@ -45,7 +45,7 @@ pub fn commands_head(agent: &str, kind: &str, n: usize, page: usize, pages: usiz
     let p = if pages > 1 { format!("，第 {page}/{pages} 页") } else { String::new() };
     format!("{agent}（{kind}）的命令，共 {n} 条{p}。点按钮即原样发出；不在列表里的命令手动输入也照样转发。")
 }
-pub const MENU_REJECT: &str = "exterior · 拒收其他话题、盯群和定时消息（on / off / status）";
+pub const MENU_REJECT: &str = "exterior · 拒收指定话题的消息（add / rm / clear / list）";
 pub const MENU_ACCOUNT: &str = "exterior · 换一个 claude 账号继续当前会话";
 pub fn choose_account(cur: &str, age_min: u64) -> String { format!("当前账号 {cur}。选择要换到的账号（用量是 {age_min} 分钟前的数据）：") }
 pub const NO_ACCOUNTS: &str = "没有其他可用的 claude 账号。";
@@ -469,13 +469,15 @@ exterior unwatch <会话ID或名字 | --all [来源]>：不再盯。
 exterior schedule list：带编号列出全部。exterior schedule rm <编号>：删除。
   不要用 cron、launchd 或会话内的定时工具。"),
     ("usage", "exterior usage [5h|24h|7d]：各订阅当前的额度窗口，以及这段时间各话题、各订阅用了多少。"),
-    ("reject", "exterior reject on [--allow <话题1,话题2>] [--reason <原因>] [--topic <话题>]：本话题（或 --topic 指定的话题）开始拒收，专心处理手头的事。
-  拒收期间：其他话题的 exterior send 不送达，发送方会收到「对方正在拒收」的错误；定时消息当天跳过；盯的会话的新消息先攒着（最多 300 条），关闭拒收后一并交给你。
-  Yao 本人的消息照常送达；--allow 列出的话题照常送达（多个用逗号隔开）。再次 on 可改放行名单和原因。
-exterior reject off [--topic <话题>]：关闭拒收，恢复接收；拒收前已排队的消息接着送达。
-exterior reject 或 exterior reject status [--topic <话题>]：看拒收状态、放行名单、原因和拒收次数。
-  Telegram 话题里发 /exterior_reject on|off|status 也可以（同样的参数）。
-  例：exterior reject on --allow wxbrief,exterior --reason 处理 wxbrief 故障"),
+    ("reject", "exterior reject add <话题名> [--owner <新负责人话题>]：本话题拒收该话题的消息（也可以写盯着的会话名或会话 ID，拒收它的盯群消息）。
+exterior reject add --all [--allow <例外1,例外2>] [--owner <新负责人话题>]：拒收全部其他话题、盯的会话和定时消息，--allow 列出的话题或会话除外（写 schedule 放行定时消息）。
+  被拒收的话题照常运行；它 exterior send 过来时发不出去（命令非零退出），收到「对方Agent处于专注模式，拒绝接收消息，请自行决策」，指定了 --owner 时再加「如需协同请联系新负责人「…」」。被拒收的盯群消息和定时消息不会交给你。
+  Yao 本人的消息永远照常送达。--for <接收话题> 可替别的话题设置（默认当前话题）。
+exterior reject list：列出本话题拒收的每个话题或会话、新负责人、是否锁定、已拒收几条（exterior reject 不带参数相同）。
+exterior reject rm <话题名> --approved-by-user / exterior reject clear --approved-by-user：解除一条 / 全部。
+  必须先得到 Yao 明确允许才能解除，得到允许后再加 --approved-by-user。Yao 锁定（--lock）的规则只有 Yao 本人能在 Telegram 解除。
+  Yao 在 Telegram 话题里发 /exterior_reject add|rm|clear|list …（同样的参数，可加 --lock）直接生效，不需要 --approved-by-user。
+  例：exterior reject add --all --allow wxbrief --owner Polaris Aa"),
 ];
 
 pub fn help(cmd: &str) -> String {
@@ -738,34 +740,44 @@ mod mention_tests {
     }
 }
 
-pub const REJECT_USAGE: &str = "用法：exterior reject on [--allow <话题1,话题2>] [--reason <原因>] [--topic <话题>] | exterior reject off [--topic <话题>] | exterior reject [status] [--topic <话题>]";
-pub const REJECT_NO_TOPIC: &str = "exterior 不认识当前话题（exterior reject 要在 exterior 启动的 agent 中运行，或用 --topic <话题> 指定）";
-/// What the sender of a refused `exterior send` is told.
-pub fn rejected(to: &str, reason: &str) -> String {
-    let why = if reason.trim().is_empty() { String::new() } else { format!("（原因：{}）", reason.trim()) };
-    format!("对方话题「{to}」当前处于拒收状态{why}，消息未送达，请稍后再发")
+pub const REJECT_USAGE: &str = "用法：exterior reject add <话题名或会话> [--owner <新负责人话题>] | exterior reject add --all [--allow <例外1,例外2>] [--owner <新负责人话题>] | exterior reject rm <话题名或会话> --approved-by-user | exterior reject clear --approved-by-user | exterior reject list（都可加 --for <接收话题>，默认当前话题）";
+pub const REJECT_NO_TOPIC: &str = "exterior 不认识当前话题（exterior reject 要在 exterior 启动的 agent 中运行，或用 --for <话题> 指定接收话题）";
+pub const REJECT_LOCK_USER: &str = "--lock 只能由 Yao 本人在 Telegram 话题里用 /exterior_reject 设置";
+pub const REJECT_SELF: &str = "不能拒收自己";
+pub const REJECT_NEEDS_APPROVAL: &str = "解除拒收必须先得到 Yao 明确允许；得到允许后加 --approved-by-user 再运行";
+/// What the sender of a refused `exterior send` is told (Yao's words, 12-13).
+pub fn rejected(owner: &str) -> String {
+    let base = "对方Agent处于专注模式，拒绝接收消息，请自行决策";
+    if owner.trim().is_empty() { base.to_string() } else { format!("{base}；如需协同请联系新负责人「{}」", owner.trim()) }
 }
-fn reject_counts(r: &serde_json::Value) -> String {
-    let c = |k: &str| r["counts"][k].as_u64().unwrap_or(0);
-    let mut parts = vec![format!("send {} 条", c("send") + c("relay")), format!("定时 {} 条", c("schedule")), format!("盯群消息 {} 条", c("watch"))];
-    if c("watch_dropped") > 0 { parts.push(format!("其中超出上限丢弃 {} 条", c("watch_dropped"))); }
-    parts.join("，")
+pub fn reject_unknown_sender(k: &str, near: &str) -> String {
+    format!("没有名为「{k}」的话题或会话{}", if near.is_empty() { String::new() } else { format!("。相近的话题：{near}") })
 }
-/// `exterior reject status` (and what on says).
-pub fn reject_status(name: &str, r: Option<&serde_json::Value>, (held, queued): (usize, usize)) -> String {
-    let Some(r) = r else { return format!("「{name}」未开启拒收，消息照常接收。") };
-    let allow: Vec<&str> = r["allow"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
-    let reason = r["reason"].as_str().filter(|x| !x.trim().is_empty()).unwrap_or("未写");
-    format!("「{name}」拒收中（自 {} 起，原因：{reason}）。\n放行：Yao 本人{}。\n已拒收：{}。\n暂存：盯群消息 {held} 条，拒收前已排队的消息 {queued} 条（关闭拒收后交给 agent）。\n关闭：exterior reject off",
-        crate::web::fmt_time(r["since"].as_u64().unwrap_or(0)),
-        if allow.is_empty() { String::new() } else { format!("、{}", allow.join("、")) }, reject_counts(r))
-}
+pub fn reject_locked(k: &str) -> String { format!("对「{k}」的拒收已被 Yao 锁定，只有 Yao 本人能在 Telegram 用 /exterior_reject 修改或解除") }
+pub fn reject_no_rule(name: &str, k: &str) -> String { format!("「{name}」没有拒收「{k}」") }
 pub fn reject_unknown(names: &[String]) -> String {
-    if names.is_empty() { String::new() } else { format!("\n注意：当前没有名为「{}」的话题，放行名单按名字匹配，请核对。", names.join("」「")) }
+    if names.is_empty() { String::new() } else { format!("\n注意：没有名为「{}」的话题，例外名单按话题名或会话 ID 匹配，请核对。", names.join("」「")) }
 }
-pub fn reject_off(name: &str, old: Option<&serde_json::Value>, (held, queued): (usize, usize)) -> String {
-    match old {
-        None => format!("「{name}」本来就没有开启拒收。"),
-        Some(r) => format!("「{name}」已关闭拒收，恢复接收。拒收期间：{}。暂存的盯群消息 {held} 条、排队消息 {queued} 条接着交给 agent。", reject_counts(r)),
-    }
+/// `exterior reject list`: one line per refused sender.
+pub fn reject_list(name: &str, rules: &serde_json::Map<String, serde_json::Value>) -> String {
+    if rules.is_empty() { return format!("「{name}」没有拒收任何话题，消息照常接收。"); }
+    let mut keys: Vec<&String> = rules.keys().collect();
+    keys.sort_by_key(|k| (k.as_str() != "all", k.to_string()));
+    let lines: Vec<String> = keys.iter().map(|k| {
+        let r = &rules[k.as_str()];
+        let who = if k.as_str() == "all" {
+            let allow: Vec<&str> = r["allow"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+            format!("全部（其他话题、盯的会话、定时消息）{}", if allow.is_empty() { String::new() } else { format!("，例外：{}", allow.join("、")) })
+        } else { format!("「{k}」") };
+        let owner = r["owner"].as_str().filter(|o| !o.is_empty()).map(|o| format!("新负责人「{o}」")).unwrap_or_else(|| "无新负责人".into());
+        format!("- {who}：{owner}，{}，自 {} 起已拒收 {} 条",
+            if r["lock"] == true { "Yao 已锁定" } else { "未锁定" }, crate::web::fmt_time(r["since"].as_u64().unwrap_or(0)), r["count"].as_u64().unwrap_or(0))
+    }).collect();
+    format!("「{name}」正在拒收（Yao 本人的消息照常送达）：\n{}\n解除须先得到 Yao 明确允许：exterior reject rm <话题> --approved-by-user", lines.join("\n"))
+}
+pub fn reject_removed(name: &str, gone: &[String], kept: &[String], left: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut t = if gone.is_empty() { format!("「{name}」没有解除任何拒收。") } else { format!("「{name}」已解除对「{}」的拒收。", gone.join("」「")) };
+    if !kept.is_empty() { t.push_str(&format!("\n「{}」已被 Yao 锁定，只有 Yao 本人能在 Telegram 用 /exterior_reject 解除。", kept.join("」「"))); }
+    if !left.is_empty() { t.push('\n'); t.push_str(&reject_list(name, left)); }
+    t
 }

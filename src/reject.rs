@@ -1,99 +1,112 @@
-//! `exterior reject`: a topic busy with something that matters takes, for a while, no messages from other topics
-//! (`exterior send`), no watch batches and no schedules; the user's own messages always reach it. Topics on its
-//! allow list still get through. Kept in state.json ("reject": topic → record), so a restart keeps it.
-//! What is refused: a send fails at the sender with a clear answer; a schedule is skipped for the day; watched chats'
-//! messages wait in the watch batch (at most HOLD_MAX) and go to the topic once it takes messages again.
+//! `exterior reject`: a topic keeps a list of senders it refuses (state.json "reject": receiving topic → sender key →
+//! rule). A sender key is another topic's name, a watched chat's id, or "all" (every other topic, every watched chat
+//! and the schedules, but for the rule's allow list). A refused `exterior send` fails at the sender with Yao's words
+//! (and the rule's new owner, if it has one); the sender itself goes on. A refused watched message or schedule does
+//! not reach the topic. The user's own messages are never refused.
+//! Taking a rule away needs the user: from an agent only with --approved-by-user, and a rule the user locked
+//! (/exterior_reject … --lock in Telegram) only by the user himself in Telegram.
 use crate::store;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
 /// Read-change-write of the "reject" record, one at a time.
 static LOCK: Mutex<()> = Mutex::new(());
-/// Watched chats' messages kept for a refusing topic, at most; older ones go first.
-pub const HOLD_MAX: usize = 300;
+pub const ALL: &str = "all";
+/// The sender key of the schedules (for an allow list).
+pub const SCHEDULE: &str = "schedule";
 
 fn all() -> Value { let v = store::state("reject"); if v.is_object() { v } else { json!({}) } }
 
-/// The topic's record ({allow, reason, since, counts}) while it refuses.
-pub fn get(tid: &str) -> Option<Value> { let v = all()[tid].clone(); v.is_object().then_some(v) }
-pub fn on(tid: &str) -> bool { get(tid).is_some() }
+/// The topic's rules: sender key → {owner, allow, lock, chat, count, since}.
+pub fn rules(tid: &str) -> serde_json::Map<String, Value> { all()[tid].as_object().cloned().unwrap_or_default() }
 
-/// Turn it on (or change its allow list and reason, keeping the counts if it was on already).
-pub fn set(tid: &str, allow: &[String], reason: &str) -> Value {
+/// Add a rule (or change it: owner, allow and lock as given; count and since stay).
+pub fn add(tid: &str, key: &str, chat: &str, owner: &str, allow: &[String], lock: bool) -> Value {
     let _g = LOCK.lock().unwrap();
     let mut a = all();
-    let old = a[tid].clone();
-    let r = json!({
-        "allow": allow, "reason": reason,
-        "since": old["since"].as_u64().unwrap_or_else(store::now),
-        "counts": if old["counts"].is_object() { old["counts"].clone() } else { json!({}) },
-    });
-    a[tid] = r.clone();
+    let old = a[tid][key].clone();
+    let r = json!({"owner": owner, "allow": allow, "lock": lock, "chat": chat,
+        "count": old["count"].as_u64().unwrap_or(0), "since": old["since"].as_u64().unwrap_or_else(store::now)});
+    if !a[tid].is_object() { a[tid] = json!({}); }
+    a[tid][key] = r.clone();
     store::set_state("reject", a);
     r
 }
 
-/// Turn it off; the record it had.
-pub fn clear(tid: &str) -> Option<Value> {
+/// Take rules away (all of them when `key` is None); `user`: the user himself, who may take locked ones too.
+/// (taken, kept because locked)
+pub fn remove(tid: &str, key: Option<&str>, user: bool) -> (Vec<String>, Vec<String>) {
     let _g = LOCK.lock().unwrap();
     let mut a = all();
-    let old = a.as_object_mut()?.remove(tid)?;
+    let Some(m) = a[tid].as_object_mut() else { return (vec![], vec![]) };
+    let keys: Vec<String> = m.keys().filter(|k| key.is_none_or(|w| *k == w || m[*k]["chat"] == w)).cloned().collect();
+    let (mut gone, mut kept) = (vec![], vec![]);
+    for k in keys {
+        if m[&k]["lock"] == true && !user { kept.push(k); } else { m.remove(&k); gone.push(k); }
+    }
+    if m.is_empty() { a.as_object_mut().unwrap().remove(tid); }
     store::set_state("reject", a);
-    Some(old)
+    (gone, kept)
 }
 
-/// Add n to one of the topic's counts (send, schedule, relay, watch, watch_dropped), if it refuses.
-pub fn count(tid: &str, kind: &str, n: u64) {
-    if n == 0 { return; }
+/// A message to `tid` from a sender known by these keys (a topic's name and chat; a watched chat's id and name;
+/// SCHEDULE): the rule that refuses it (counted), or None. A rule for the sender itself first, else "all" unless
+/// its allow list names the sender.
+pub fn refuses(tid: &str, sender: &[&str]) -> Option<(String, Value)> {
+    if sender.contains(&tid) { return None; }
+    let rs = rules(tid);
+    let is = |k: &str, r: &Value| sender.iter().any(|s| !s.is_empty() && (s.trim() == k || r["chat"].as_str() == Some(s.trim())));
+    let hit = rs.iter().find(|(k, r)| k.as_str() != ALL && is(k, r)).map(|(k, r)| (k.clone(), r.clone()))
+        .or_else(|| rs.get(ALL).filter(|r| !r["allow"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).any(|x| sender.iter().any(|s| s.trim() == x.trim())))
+            .map(|r| (ALL.to_string(), r.clone())))?;
     let _g = LOCK.lock().unwrap();
     let mut a = all();
-    if !a[tid].is_object() { return; }
-    let c = a[tid]["counts"][kind].as_u64().unwrap_or(0);
-    a[tid]["counts"][kind] = json!(c + n);
-    store::set_state("reject", a);
+    if a[tid][&hit.0].is_object() { a[tid][&hit.0]["count"] = json!(a[tid][&hit.0]["count"].as_u64().unwrap_or(0) + 1); store::set_state("reject", a); }
+    Some(hit)
 }
 
-/// Whether the topic's allow list lets this sender (its name or chat) through.
-pub fn allowed(r: &Value, sender: &[&str]) -> bool {
-    r["allow"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).any(|x| sender.iter().any(|s| !s.is_empty() && s.trim() == x.trim()))
-}
+/// What `exterior reject` was given.
+#[derive(Debug, PartialEq, Default)]
+pub struct Cmd { pub action: String, pub key: String, pub owner: String, pub allow: Vec<String>, pub lock: bool, pub approved: bool, pub recv: Option<String> }
 
-/// A message from another topic (`sender`: its name and chat) to `tid`: the record when it is refused (and counted
-/// as `kind`), None when it may go.
-pub fn refuses(tid: &str, kind: &str, sender: &[&str]) -> Option<Value> {
-    let r = get(tid)?;
-    if sender.contains(&tid) || allowed(&r, sender) { return None; }
-    count(tid, kind, 1);
-    Some(r)
-}
-
-/// `exterior reject [on|off|status] [--allow a,b] [--reason …] [--topic …]`, parsed: (what, allow, reason, topic).
-/// A flag's value is every word up to the next flag (names may have spaces); allow names are split at commas.
-pub fn parse(what: &str, rest: &str) -> Result<(String, Option<Vec<String>>, Option<String>, Option<String>), String> {
-    // the action may come after the flags too, and "status" is the default
-    let mut words: Vec<&str> = what.split_whitespace().chain(rest.split_whitespace()).collect();
-    let action = match words.first().copied() {
-        Some(w) if !w.starts_with("--") => { words.remove(0); w.to_string() }
-        _ => "status".into(),
-    };
-    let action = match action.as_str() { "" | "status" | "list" => "status", "on" => "on", "off" => "off", _ => return Err(crate::text::REJECT_USAGE.into()) }.to_string();
-    let (mut allow, mut reason, mut topic) = (None, None, None);
+/// `exterior reject add <话题或会话> | --all [--allow a,b] [--owner 新负责人] [--for 接收话题] [--lock]`,
+/// `rm <话题或会话> --approved-by-user`, `clear --approved-by-user`, `list`. A flag's value is every word up to the
+/// next flag (names may have spaces); allow names are split at commas.
+pub fn parse(what: &str, rest: &str) -> Result<Cmd, String> {
+    let usage = || crate::text::REJECT_USAGE.to_string();
+    let words: Vec<&str> = what.split_whitespace().chain(rest.split_whitespace()).collect();
+    let mut c = Cmd { action: "list".into(), ..Cmd::default() };
     let mut i = 0;
+    if let Some(w) = words.first().filter(|w| !w.starts_with("--")) { c.action = w.to_string(); i = 1; }
+    if !["add", "rm", "clear", "list"].contains(&c.action.as_str()) { return Err(usage()); }
+    // the sender key: the words before the first flag
+    let mut j = i;
+    while j < words.len() && !words[j].starts_with("--") { j += 1; }
+    c.key = words[i..j].join(" ");
+    i = j;
     while i < words.len() {
         let flag = words[i];
         let mut j = i + 1;
         while j < words.len() && !words[j].starts_with("--") { j += 1; }
         let val = words[i + 1..j].join(" ");
         match flag {
-            "--allow" => allow = Some(val.split([',', '，', '、']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>()),
-            "--reason" => reason = Some(val),
-            "--topic" if !val.is_empty() => topic = Some(val),
-            _ => return Err(crate::text::REJECT_USAGE.into()),
+            "--all" if val.is_empty() && c.key.is_empty() => c.key = ALL.into(),
+            "--owner" | "--delegate" | "--redirect" if !val.is_empty() => c.owner = val,
+            "--allow" => c.allow = val.split([',', '，', '、']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--for" if !val.is_empty() => c.recv = Some(val),
+            "--lock" if val.is_empty() => c.lock = true,
+            "--approved-by-user" if val.is_empty() => c.approved = true,
+            _ => return Err(usage()),
         }
         i = j;
     }
-    if action != "on" && (allow.is_some() || reason.is_some()) { return Err(crate::text::REJECT_USAGE.into()); }
-    Ok((action, allow, reason, topic))
+    let ok = match c.action.as_str() {
+        "add" => !c.key.is_empty() && (c.allow.is_empty() || c.key == ALL),
+        "rm" => !c.key.is_empty() && c.owner.is_empty() && c.allow.is_empty() && !c.lock,
+        _ => c.key.is_empty() && c.owner.is_empty() && c.allow.is_empty() && !c.lock,
+    };
+    if !ok { return Err(usage()); }
+    Ok(c)
 }
 
 #[cfg(test)]
@@ -102,19 +115,19 @@ mod tests {
 
     #[test]
     fn parsing() {
-        assert_eq!(parse("", "").unwrap().0, "status");
-        assert_eq!(parse("status", "--topic Polaris Aa").unwrap(), ("status".into(), None, None, Some("Polaris Aa".into())));
-        let (a, allow, reason, topic) = parse("on", "--allow wxbrief,exterior 开发，Polaris Ab --reason 修 wxbrief 故障").unwrap();
-        assert_eq!(a, "on");
-        assert_eq!(allow.unwrap(), vec!["wxbrief", "exterior 开发", "Polaris Ab"]);
-        assert_eq!(reason.as_deref(), Some("修 wxbrief 故障"));
-        assert_eq!(topic, None);
-        assert_eq!(parse("on", "").unwrap(), ("on".into(), None, None, None));
-        // the action comes first: after a flag it is part of the flag's value
-        assert_eq!(parse("--topic", "X off").unwrap(), ("status".into(), None, None, Some("X off".into())));
-        assert!(parse("maybe", "").is_err());
-        assert!(parse("off", "--allow x").is_err());
-        assert!(parse("on", "--bogus").is_err());
+        assert_eq!(parse("", "").unwrap().action, "list");
+        assert_eq!(parse("list", "--for Polaris A").unwrap().recv.as_deref(), Some("Polaris A"));
+        let c = parse("add", "exterior 开发 --owner 新 负责人 --for 收件").unwrap();
+        assert_eq!((c.key.as_str(), c.owner.as_str(), c.recv.as_deref(), c.lock), ("exterior 开发", "新 负责人", Some("收件"), false));
+        let c = parse("add", "--all --allow wxbrief,exterior 开发，B --delegate X --lock").unwrap();
+        assert_eq!((c.key.as_str(), c.allow.clone(), c.owner.as_str(), c.lock), (ALL, vec!["wxbrief".to_string(), "exterior 开发".into(), "B".into()], "X", true));
+        assert_eq!(parse("add", "--redirect Y abc").unwrap_err(), crate::text::REJECT_USAGE, "the key comes first");
+        assert_eq!(parse("rm", "A B --approved-by-user").unwrap(), Cmd { action: "rm".into(), key: "A B".into(), approved: true, ..Cmd::default() });
+        assert!(parse("clear", "--approved-by-user").unwrap().approved);
+        assert!(!parse("clear", "").unwrap().approved);
+        for (w, r) in [("add", ""), ("add", "A --allow x"), ("rm", ""), ("clear", "A"), ("on", ""), ("add", "A --bogus"), ("rm", "A --owner B")] {
+            assert!(parse(w, r).is_err(), "{w} {r}");
+        }
     }
 
     #[test]
@@ -124,24 +137,25 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("EXTERIOR_VAR", &dir);
         store::set_state("reject", json!({}));
-        assert!(!on("tgbot:a"));
-        assert!(refuses("tgbot:a", "send", &["B", "tgbot:b"]).is_none(), "off: everything goes");
-        set("tgbot:a", &["wxbrief".into()], "专注");
-        assert!(refuses("tgbot:a", "send", &["B", "tgbot:b"]).is_some());
-        assert!(refuses("tgbot:a", "send", &["wxbrief", "tgbot:w"]).is_none(), "allowed by name");
-        assert!(refuses("tgbot:a", "send", &["A", "tgbot:a"]).is_none(), "itself");
-        count("tgbot:a", "watch", 3);
-        // on again: allow and reason change, counts and since stay
-        let since = get("tgbot:a").unwrap()["since"].clone();
-        set("tgbot:a", &[], "新原因");
-        let r = get("tgbot:a").unwrap();
-        assert_eq!((r["counts"]["send"].as_u64(), r["counts"]["watch"].as_u64(), r["reason"].as_str(), r["since"].clone()), (Some(1), Some(3), Some("新原因"), since));
-        assert!(refuses("tgbot:a", "send", &["wxbrief", "tgbot:w"]).is_some(), "allow list replaced");
+        assert!(refuses("tgbot:a", &["B", "tgbot:b"]).is_none(), "no rules: everything goes");
+        add("tgbot:a", "B", "tgbot:b", "C", &[], false);
+        assert_eq!(refuses("tgbot:a", &["B", "tgbot:b"]).map(|r| r.0), Some("B".into()));
+        assert_eq!(refuses("tgbot:a", &["B 改名了", "tgbot:b"]).map(|r| r.0), Some("B".into()), "by chat after a rename");
+        assert!(refuses("tgbot:a", &["D", "tgbot:d"]).is_none());
+        add("tgbot:a", ALL, "", "", &["wxbrief".into(), SCHEDULE.into()], true);
+        assert_eq!(refuses("tgbot:a", &["D", "tgbot:d"]).map(|r| r.0), Some(ALL.into()));
+        assert!(refuses("tgbot:a", &["wxbrief", "tgbot:w"]).is_none(), "allowed");
+        assert!(refuses("tgbot:a", &[SCHEDULE]).is_none(), "schedules allowed");
+        assert!(refuses("tgbot:a", &["A", "tgbot:a"]).is_none(), "itself");
+        assert_eq!(refuses("tgbot:a", &["B", "tgbot:b"]).map(|r| r.1["owner"].clone()), Some(json!("C")), "its own rule before all");
+        // changed again: count and since stay
+        add("tgbot:a", "B", "tgbot:b", "", &[], false);
+        assert_eq!(rules("tgbot:a")["B"]["count"], json!(3));
         // kept on disk: what a restart reads
-        assert_eq!(store::load(&store::path("state.json"))["reject"]["tgbot:a"]["counts"]["send"], json!(2));
-        assert!(clear("tgbot:a").is_some());
-        assert!(!on("tgbot:a") && clear("tgbot:a").is_none());
-        count("tgbot:a", "send", 1);
-        assert!(get("tgbot:a").is_none(), "no count without a record");
+        assert_eq!(store::load(&store::path("state.json"))["reject"]["tgbot:a"]["all"]["lock"], json!(true));
+        // a locked one stays unless the user takes it away
+        assert_eq!(remove("tgbot:a", None, false), (vec!["B".to_string()], vec![ALL.to_string()]));
+        assert_eq!(remove("tgbot:a", Some(ALL), true), (vec![ALL.to_string()], vec![]));
+        assert!(rules("tgbot:a").is_empty() && store::state("reject")["tgbot:a"].is_null());
     }
 }

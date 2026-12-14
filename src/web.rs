@@ -544,7 +544,7 @@ fn respond(mut req: Request) {
                     "topic" => daemon::topic_cmd(&g("to"), &g("text")),
                     "draft" => daemon::draft_cmd(&g("to"), &g("text")),
                     "schedule" => daemon::schedule_cmd(&g("to"), &g("text")),
-                    "reject" => daemon::reject_cmd(&g("from"), &g("to"), &g("text")),
+                    "reject" => daemon::reject_cmd(&g("from"), &g("to"), &g("text"), false),
                     "drain" => { let left = daemon::drain(std::time::Duration::from_secs(params::num("drain_s"))); Ok(text::drained(left)) }
                     _ => daemon::relay(&g("from"), &g("to"), &g("text")),
                 });

@@ -167,9 +167,9 @@ exit $rc"#);
 # exterior topic open <话题名> [--agent X] [--model M] [--device D]：开一个新话题交给另一个 agent（返回 chat；不指定时用设置里的默认 agent 和模型，开在默认设备上）；exterior topic close <话题名或 chat>：任务完成后关闭。
 # exterior draft <会话ID或名字> <内容>：写一条 brief 草稿等 Yao 处理；exterior draft list；exterior draft rm <编号>。
 # exterior schedule list / add <HH:MM> <话题名> <内容> / rm <编号>：每天定时发给某个话题的消息（旧金山时间）。
-# exterior reject on [--allow 话题1,话题2] [--reason 原因] / off / status：本话题拒收其他话题、盯群和定时消息（Yao 的消息照常送达）。
+# exterior reject add <话题名> [--owner 新负责人] / add --all [--allow 例外] / list / rm <话题名> --approved-by-user / clear --approved-by-user：拒收指定话题的消息（解除须先得到 Yao 允许）。
 # 由 exterior 安装，每次启动时覆盖。
-USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject on [--allow 话题,…] [--reason 原因]|off|status | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
+USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject add <话题> [--owner 新负责人]|add --all [--allow 例外]|list|rm <话题> --approved-by-user|clear --approved-by-user | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
 usage() {{ echo "$USAGE" >&2; exit 2; }}
 # --help / -h anywhere: the usage, nothing sent
 # (send: only in place of the topic; what it sends may say --help)
@@ -184,7 +184,7 @@ case "$1" in
   topic) [ $# -ge 3 ] || usage; cmd=topic; to=$2; shift 2; text="$*" ;;
   draft) [ $# -ge 2 ] || usage; cmd=draft; to=$2; shift 2; text="$*" ;;
   schedule) [ $# -ge 2 ] || usage; cmd=schedule; to=$2; shift 2; text="$*" ;;
-  reject) cmd=reject; to=${{2:-status}}; if [ $# -ge 2 ]; then shift 2; else shift; fi; text="$*" ;;
+  reject) cmd=reject; to=${{2:-list}}; if [ $# -ge 2 ]; then shift 2; else shift; fi; text="$*" ;;
   *) usage ;;
 esac
 {post}
@@ -197,7 +197,7 @@ fn send_ps1(dev: &Value) -> String {
     // with a byte order mark: Windows PowerShell reads a file without one in the local code page
     format!("\u{feff}{}", format!(r#"# exterior send <话题名> <内容>：经 exterior 给其他话题发消息，自动署名。内容里写 ![说明](路径) 可附图片或文件。
 # 由 exterior 安装，每次启动时覆盖。
-$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject on [--allow 话题,…] [--reason 原因]|off|status | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
+$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject add <话题> [--owner 新负责人]|add --all [--allow 例外]|list|rm <话题> --approved-by-user|clear --approved-by-user | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
 $cmd = [string]$args[0]; $to = ''; $text = ''
 $help = if ($cmd -eq 'send') {{ $args.Count -ge 2 -and ($args[1] -eq '--help' -or $args[1] -eq '-h') }} else {{ [bool]($args | Where-Object {{ $_ -eq '--help' -or $_ -eq '-h' }}) }}
 if ($help) {{ [Console]::Out.WriteLine($usage); exit 0 }}
@@ -206,7 +206,7 @@ elseif ($cmd -eq 'watch') {{ if ($args.Count -ge 2) {{ $to = ($args[1..($args.Co
 elseif ($cmd -eq 'unwatch' -and $args.Count -ge 2) {{ $to = ($args[1..($args.Count - 1)] | ForEach-Object {{ [string]$_ }}) -join ' ' }}
 elseif ($cmd -eq 'usage' -and $args.Count -le 2) {{ if ($args.Count -eq 2) {{ $to = [string]$args[1] }} }}
 elseif ($cmd -eq 'help' -and $args.Count -le 2) {{ if ($args.Count -eq 2) {{ $to = [string]$args[1] }} }}
-elseif ($cmd -eq 'reject') {{ $to = 'status'; if ($args.Count -ge 2) {{ $to = [string]$args[1] }}; if ($args.Count -ge 3) {{ $text = ($args[2..($args.Count - 1)] | ForEach-Object {{ [string]$_ }}) -join ' ' }} }}
+elseif ($cmd -eq 'reject') {{ $to = 'list'; if ($args.Count -ge 2) {{ $to = [string]$args[1] }}; if ($args.Count -ge 3) {{ $text = ($args[2..($args.Count - 1)] | ForEach-Object {{ [string]$_ }}) -join ' ' }} }}
 elseif (($cmd -eq 'topic' -and $args.Count -ge 3) -or (($cmd -eq 'draft' -or $cmd -eq 'schedule') -and $args.Count -ge 2)) {{ $to = [string]$args[1]; if ($args.Count -ge 3) {{ $text = ($args[2..($args.Count - 1)] | ForEach-Object {{ [string]$_ }}) -join ' ' }} }}
 else {{ [Console]::Error.WriteLine($usage); exit 2 }}
 $key = (Get-Content -Raw -Encoding UTF8 -LiteralPath {key}).Trim()
@@ -331,8 +331,8 @@ mod tests {
             assert_eq!(run(&["schedule", "add", "07:30", "exterior 开发", "看看"]), Some(0));
             assert_eq!(run(&["schedule"]), Some(2));
             assert_eq!(run(&["reject"]), Some(0));
-            assert_eq!(run(&["reject", "on", "--allow", "wxbrief,exterior 开发", "--reason", "专注"]), Some(0));
-            assert_eq!(run(&["reject", "off"]), Some(0));
+            assert_eq!(run(&["reject", "add", "--all", "--allow", "wxbrief,exterior 开发", "--owner", "主协调"]), Some(0));
+            assert_eq!(run(&["reject", "rm", "exterior 开发", "--approved-by-user"]), Some(0));
             // each invocation has its own request id (curl's retries of it carry the same one)
             let g: Vec<_> = got.lock().unwrap().iter().map(|b| form(b)).collect();
             let rids: Vec<String> = g.iter().map(|f| f.get("rid").cloned().unwrap_or_default()).collect();
@@ -343,7 +343,7 @@ mod tests {
             assert_eq!(g, vec![want("watch", "wx@chatroom", ""), want("send", "主协调", "a b"),
                                want("send", "exterior 开发", "中文 & 符号 = %20 + \"引号\"\n第二行 '单引号'"), want("watch", "", ""), want("usage", "7d", ""),
                                want("watch", "--all wechat", ""), want("topic", "open", "新任务"), want("draft", "list", ""), want("draft", "123@chatroom", "你好 明天见"), want("watch", "--flush", ""), want("send", "收件", "用 --help 看用法"), want("schedule", "add", "07:30 exterior 开发 看看"),
-                               want("reject", "status", ""), want("reject", "on", "--allow wxbrief,exterior 开发 --reason 专注"), want("reject", "off", "")], "windows {windows}");
+                               want("reject", "list", ""), want("reject", "add", "--all --allow wxbrief,exterior 开发 --owner 主协调"), want("reject", "rm", "exterior 开发 --approved-by-user")], "windows {windows}");
             // on Windows nothing but ASCII may reach curl's command line
             let args = std::fs::read_to_string(&log).unwrap();
             assert_eq!(args.is_ascii(), windows, "{args}");
