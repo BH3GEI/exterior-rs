@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "exterior"
-version = "0.9.68"
+version = "0.9.69"
 dependencies = [
  "chacha20poly1305",
  "getrandom",

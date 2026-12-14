@@ -1139,6 +1139,9 @@ fn agy_keep(info: &Arc<Mutex<Value>>, model: &Arc<Mutex<Option<String>>>, res: &
     if let Some(m) = res["models"]["currentModelId"].as_str() { *model.lock().unwrap() = Some(m.to_string()); }
 }
 
+/// The longest one-line "⚠ …" from agy taken for its error (see read_agy); longer is an answer.
+const AGY_WARN_MAX: usize = 300;
+
 /// agy's output (ACP: answers to our requests, its own requests, session/update notifications) as events.
 #[allow(clippy::too_many_arguments)]
 fn read_agy(out: impl std::io::Read, spec: &Spec, tx: &Sender<Ev>, gen: u64, busy: &Arc<Mutex<bool>>, pending: &Pending, stdin: &Stdin,
@@ -1148,6 +1151,10 @@ fn read_agy(out: impl std::io::Read, spec: &Spec, tx: &Sender<Ev>, gen: u64, bus
     // a tool call or a new message since the last words: the next words start a new paragraph
     let mut gap = false;
     let mut last_msg: Option<String> = None;
+    // agy says some failures (an executor it could not build, say) as words of its own, one line "⚠ …", and then
+    // ends the turn as if all went well: such a line, the turn's first words, is held back, and if nothing follows
+    // it is the turn's error (so it is retried like any other)
+    let mut held = String::new();
     let mut tools: HashMap<String, Value> = HashMap::new();
     let step = |title: String, body: String| { let _ = tx.send(Ev::Step { tid: tid.clone(), gen, title, body }); };
     let flush = |thought: &mut String| { let t = std::mem::take(thought); if !t.trim().is_empty() { step(text::THINKING.into(), t.trim().to_string()); } };
@@ -1163,7 +1170,12 @@ fn read_agy(out: impl std::io::Read, spec: &Spec, tx: &Sender<Ev>, gen: u64, bus
             if let Some(u) = crate::usage::from_agy_acp(&r["usage"], &m) { let _ = tx.send(Ev::Usage { tid: tid.clone(), uses: vec![u] }); }
             agy_quota(spec, tx);
             let why = r["stopReason"].as_str().unwrap_or("");
-            let error = v["error"]["message"].as_str().map(String::from);
+            let mut error = v["error"]["message"].as_str().map(String::from);
+            let h = std::mem::take(&mut held);
+            if !h.is_empty() {
+                if error.is_none() { error = Some(h.trim().trim_start_matches(['⚠', '\u{fe0f}']).trim().to_string()); }
+                else { reply.push_str(&h); let _ = tx.send(Ev::Text { tid: tid.clone(), gen, delta: h }); }
+            }
             if !matches!(why, "" | "end_turn" | "cancelled") { let _ = tx.send(Ev::Note { tid: tid.clone(), gen, text: text::agy_stopped_by(why) }); }
             step(text::event_title("session/prompt"), pretty(if r.is_null() { &v } else { r }));
             let t = reply.trim().to_string();
@@ -1203,11 +1215,19 @@ fn read_agy(out: impl std::io::Read, spec: &Spec, tx: &Sender<Ev>, gen: u64, bus
                 if mid.is_some() && mid != last_msg { if last_msg.is_some() { gap = true; } last_msg = mid; }
                 let d = if gap && !reply.is_empty() && !reply.ends_with("\n\n") { format!("\n\n{d}") } else { d.to_string() };
                 gap = false;
+                let line = format!("{held}{d}");
+                if reply.is_empty() && line.trim_start().starts_with('⚠') && !line.trim().contains('\n') && line.chars().count() <= AGY_WARN_MAX {
+                    held = line;
+                    continue;
+                }
+                let d = std::mem::take(&mut held) + &d;
                 reply.push_str(&d);
                 let _ = tx.send(Ev::Text { tid: tid.clone(), gen, delta: d });
             }
             "agent_thought_chunk" => thought.push_str(u["content"]["text"].as_str().unwrap_or("")),
             "tool_call" | "tool_call_update" => {
+                // work after the line: it was words after all
+                if !held.is_empty() { let h = std::mem::take(&mut held); reply.push_str(&h); let _ = tx.send(Ev::Text { tid: tid.clone(), gen, delta: h }); }
                 gap = true;
                 let id = u["toolCallId"].as_str().unwrap_or("").to_string();
                 let t = tools.entry(id.clone()).or_insert_with(|| json!({}));
@@ -1730,6 +1750,21 @@ mod read_tests {
         let u = evs.iter().find_map(|e| match e { Ev::Usage { uses, .. } => Some(uses.clone()), _ => None }).unwrap();
         assert_eq!((u[0].model.as_str(), u[0].input, u[0].output, u[0].cache_read), ("gemini-4-neon-high", 10925, 267, 6617));
         // stopped with session/cancel
+        // agy's own one-line failure, then end_turn (12-14, right after agy1 started): the turn's error, retried as such
+        let end = json!({"jsonrpc": "2.0", "id": "turn", "result": {"stopReason": "end_turn"}});
+        let msg = |t: &str| up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}));
+        let evs = feed_agy(&[msg("⚠ failed to construct executor: "), msg("unknown model key MODEL_PLACEHOLDER_M535: model not found"), end.clone()]);
+        assert!(!evs.iter().any(|e| matches!(e, Ev::Text { .. })));
+        let err = evs.iter().find_map(|e| match e { Ev::Done { text: None, error: Some(x), .. } => Some(x.clone()), _ => None }).unwrap();
+        assert_eq!(err, "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found");
+        assert!(transient(&err));
+        // words that only start with the sign (more lines, or work after it) are the answer
+        let evs = feed_agy(&[msg("⚠️ 注意：\n这里有两件事"), end.clone()]);
+        assert!(matches!(evs.iter().find(|e| matches!(e, Ev::Done { .. })), Some(Ev::Done { text: Some(t), error: None, .. }) if t.starts_with("⚠️ 注意")));
+        let evs = feed_agy(&[msg("⚠️ 先看一下"), up(json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "ls", "status": "in_progress"})), msg("好了"), end]);
+        let text: String = evs.iter().filter_map(|e| match e { Ev::Text { delta, .. } => Some(delta.as_str()), _ => None }).collect();
+        assert_eq!(text, "⚠️ 先看一下\n\n好了");
+        assert!(matches!(evs.iter().find(|e| matches!(e, Ev::Done { .. })), Some(Ev::Done { error: None, .. })));
         let evs = feed_agy(&[json!({"jsonrpc": "2.0", "id": "turn", "result": {"stopReason": "cancelled"}})]);
         assert!(matches!(evs.iter().find(|e| matches!(e, Ev::Done { .. })), Some(Ev::Done { stopped: true, error: None, .. })));
         // a failed prompt says why
