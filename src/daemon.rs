@@ -655,12 +655,16 @@ fn watcher(sessions: Sessions, own: Own, tx: Sender<Ev>) {
             Ok(v) => {
                 let now = store::now();
                 let mut got = false;
+                // topics in focus mode (exterior reject): their watched chats' messages do not reach them
+                let refusing: HashSet<String> = reject::topics().into_iter().collect();
+                let mut refused: HashMap<String, u64> = HashMap::new();
                 for m in v.as_array().into_iter().flatten() {
                     last = last.max(m["id"].as_u64().unwrap_or(0));
                     let (chat, source) = (m["chat"].as_str().unwrap_or(""), m["source"].as_str().unwrap_or(""));
                     // each topic once, however many of its entries cover the chat
                     let out = format!("-{chat}");
                     for (tid, _) in watched.iter().filter(|(_, l)| !l.contains(&out) && l.iter().any(|e| watch_covers(e, chat, source))) {
+                        if refusing.contains(tid) { *refused.entry(tid.clone()).or_default() += 1; continue; }
                         let name = m["chat_name"].as_str().filter(|n| !n.is_empty()).unwrap_or(chat).to_string();
                         pend(|p| { let e = p.entry(tid.clone()).or_insert_with(|| Pend { lines: vec![], first: now, at: now }); e.lines.push((name, watch_line(m))); e.at = now; });
                         got = true;
@@ -668,6 +672,7 @@ fn watcher(sessions: Sessions, own: Own, tx: Sender<Ev>) {
                 }
                 // what was read is kept before the mark moves past it
                 if got { pend_save(); }
+                for (tid, n) in refused { reject::count(&tid, n); }
             }
             Err(_) => std::thread::sleep(params::secs("reconnect_s")),
         }
@@ -889,8 +894,8 @@ pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
     // a topic that refuses the sender (exterior reject): nothing is sent or handed over, the sender is told so
     let to_name = sessions.lock().unwrap().get(&target).filter(|t| !t.deleted).map(|t| t.name.clone());
     if let Some(to_name) = to_name {
-        if let Some((k, r)) = reject::refuses(&target, &[name.as_str(), from]) {
-            store::log(&format!("relay {name} -> {to_name}: refused (reject {k})"));
+        if let Some(r) = reject::refuses(&target, &[name.as_str(), from]) {
+            store::log(&format!("relay {name} -> {to_name}: refused (reject)"));
             return Err(text::rejected(r["owner"].as_str().unwrap_or("")));
         }
     }
@@ -935,9 +940,9 @@ pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
     Ok(text::relayed(to))
 }
 
-/// `exterior reject add <话题> [--owner 新负责人] | rm <话题> --approved-by-user | list [--for 接收话题]` (and
-/// /exterior_reject in a topic, `user`: from the user himself): the topics a topic (the one asking, or --for) refuses,
-/// one by one. Taking one away: an agent only with --approved-by-user, never a locked one; locking: only the user.
+/// `exterior reject on|off|allow|unallow|status <目标话题> …` (and /exterior_reject in a topic, `user`: from the user
+/// himself, where the target may be left out: that topic). Always one named topic. Turning it off: an agent only with
+/// --approved-by-user and never once locked; locking: only the user; a locked topic's settings only the user changes.
 pub fn reject_cmd(from: &str, what: &str, rest: &str, user: bool) -> Result<String, String> {
     let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
     let c = reject::parse(what, rest)?;
@@ -948,34 +953,47 @@ pub fn reject_cmd(from: &str, what: &str, rest: &str, user: bool) -> Result<Stri
         let names: Vec<String> = sessions.lock().unwrap().values().filter(|t| !t.deleted).map(|t| t.name.clone()).collect();
         text::relay_to_unknown(w, &near_names(w, &names).join("、"))
     };
-    let (tid, name) = match &c.recv {
-        Some(w) => find(w).ok_or_else(|| unknown(w))?,
-        None => find(from).filter(|(t, _)| t == from).ok_or_else(|| text::REJECT_NO_TOPIC.to_string())?,
-    };
     let by = if user { "Yao".to_string() } else { find(from).map(|x| x.1).unwrap_or_else(|| from.to_string()) };
+    // the target, and for allow/unallow the sender after it: names may have spaces, so the split where both are topics
+    let ((tid, name), sender) = if matches!(c.action.as_str(), "allow" | "unallow") {
+        let w: Vec<&str> = c.names.split_whitespace().collect();
+        (1..w.len()).find_map(|k| Some((find(&w[..k].join(" "))?, find(&w[k..].join(" "))?))).map(|(t, s)| (t, Some(s)))
+            .ok_or_else(|| text::REJECT_ALLOW_ARGS.to_string())?
+    } else if c.names.is_empty() {
+        // only the user, in the topic itself, may leave it out
+        (if user { find(from) } else { None }.ok_or_else(|| text::REJECT_NO_TARGET.to_string())?, None)
+    } else {
+        (find(&c.names).ok_or_else(|| unknown(&c.names))?, None)
+    };
+    let cur = reject::get(&tid);
+    let locked = cur.as_ref().is_some_and(|r| r["lock"] == true);
+    if c.action != "status" && locked && !user { return Err(text::reject_locked(&name)); }
     match c.action.as_str() {
-        "add" => {
+        "on" => {
             if c.lock && !user { return Err(text::REJECT_LOCK_USER.into()); }
-            let (stid, sname) = find(&c.key).ok_or_else(|| unknown(&c.key))?;
-            if stid == tid { return Err(text::REJECT_SELF.into()); }
-            if !user && reject::rule(&tid, &stid).is_some_and(|r| r["lock"] == true) { return Err(text::reject_locked(&sname)); }
-            if !c.owner.is_empty() && find(&c.owner).is_none() { return Err(unknown(&c.owner)); }
-            reject::add(&tid, &stid, &sname, &c.owner, c.lock);
-            store::log(&format!("{name}: reject add {sname} (owner {:?}, lock {}) by {by}", c.owner, c.lock));
-            Ok(text::reject_list(&name, &reject::rules(&tid)))
+            let allow = match &c.allow {
+                Some(l) => Some(l.iter().map(|a| find(a).ok_or_else(|| unknown(a))).collect::<Result<Vec<_>, _>>()?),
+                None => None,
+            };
+            if let Some(o) = &c.owner { if find(o).is_none() { return Err(unknown(o)); } }
+            let r = reject::on(&tid, allow, c.owner.as_deref(), c.lock);
+            store::log(&format!("{name}: reject on (allow {}, owner {:?}, lock {}) by {by}", r["allow"], r["owner"], r["lock"]));
+            Ok(text::reject_status(&name, Some(&r)))
         }
-        "rm" => {
+        "allow" | "unallow" => {
+            let (stid, sname) = sender.unwrap_or_default();
+            if cur.is_none() { return Err(text::reject_not_on(&name)); }
+            reject::allow(&tid, &stid, &sname, c.action == "allow");
+            store::log(&format!("{name}: reject {} {sname} by {by}", c.action));
+            Ok(text::reject_status(&name, reject::get(&tid).as_ref()))
+        }
+        "off" => {
             if !user && !c.approved { return Err(text::REJECT_NEEDS_APPROVAL.into()); }
-            // by the topic's name now, or the name it had when it was refused
-            let stid = find(&c.key).map(|x| x.0).or_else(|| reject::rules(&tid).iter().find(|(_, r)| r["name"] == c.key.as_str()).map(|(k, _)| k.clone()));
-            let Some(r) = stid.as_deref().and_then(|s| reject::rule(&tid, s)) else { return Err(text::reject_no_rule(&name, &c.key)) };
-            let sname = r["name"].as_str().unwrap_or(&c.key).to_string();
-            if r["lock"] == true && !user { return Err(text::reject_locked(&sname)); }
-            reject::remove(&tid, stid.as_deref().unwrap_or(""));
-            store::log(&format!("{name}: reject rm {sname} by {by}"));
-            Ok(format!("{}\n{}", text::reject_removed(&name, &sname), text::reject_list(&name, &reject::rules(&tid))))
+            let old = reject::off(&tid).ok_or_else(|| text::reject_not_on(&name))?;
+            store::log(&format!("{name}: reject off by {by}"));
+            Ok(text::reject_off(&name, &old))
         }
-        _ => Ok(text::reject_list(&name, &reject::rules(&tid))),
+        _ => Ok(text::reject_status(&name, cur.as_ref())),
     }
 }
 
@@ -2099,6 +2117,8 @@ fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
         store::set_state("schedules", fired.clone());
         let tid = sessions.lock().unwrap().values().find(|s| !s.deleted && s.name == topic).map(|s| s.tid.clone());
         let Some(tid) = tid else { store::log(&format!("schedule: no topic named {topic}")); continue };
+        // a topic in focus mode (exterior reject): today's is not handed over
+        if reject::refuses(&tid, &[]).is_some() { store::log(&format!("schedule -> {topic}: refused (reject)")); continue; }
         store::log(&format!("schedule -> {topic}: {}", content.chars().take(60).collect::<String>()));
         send(own, sessions, &tid, &text::sys(&text::scheduled(&content)));
         // a scheduled turn is a turn like any other: an idle compaction may follow it (some topics have no other)
@@ -2336,7 +2356,7 @@ fn agent_names(dev: &str) -> Vec<String> {
 }
 
 fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str, src: Src) {
-    // /exterior_reject [add|rm|list …] from the user: answered here, the agent and its turn are left alone
+    // /exterior_reject [on|off|allow|unallow|status …] from the user: answered here, the agent and its turn are left alone
     if src.user() {
         let t = msg.trim();
         let head = t.split_whitespace().next().unwrap_or("");
@@ -3186,54 +3206,74 @@ mod lane_tests {
             "devices": [{"name": "here", "host": "local", "infra": dir.join("no-knowledge").display().to_string()}]}));
         store::set_state("reject", json!({}));
         let (sessions, tx) = topics(&dir, &[("tgbot:rj1", false), ("tgbot:rj2", false), ("tgbot:rj3", false), ("tgbot:rj4", false)]);
-        for (t, n) in [("tgbot:rj1", "专注"), ("tgbot:rj2", "其他"), ("tgbot:rj3", "第三"), ("tgbot:rj4", "接手")] { sessions.lock().unwrap().get_mut(t).unwrap().name = n.into(); }
+        for (t, n) in [("tgbot:rj1", "专注 话题"), ("tgbot:rj2", "其他"), ("tgbot:rj3", "放行 话题"), ("tgbot:rj4", "接手")] { sessions.lock().unwrap().get_mut(t).unwrap().name = n.into(); }
         // its turn is held: whatever reaches it waits in the queue, where it can be seen
         sessions.lock().unwrap().get_mut("tgbot:rj1").unwrap().hold = true;
         let own: Own = Arc::default();
         *CORE.lock().unwrap() = Some((own.clone(), tx.clone()));
         queue_set("tgbot:rj1", &[]);
-        assert!(reject_cmd("tgbot:rj1", "list", "", false).unwrap().contains("没有拒收"));
-        assert!(reject_cmd("", "list", "", false).is_err(), "no topic, no --for");
-        assert!(reject_cmd("tgbot:rj1", "add", "专注", false).is_err(), "not itself");
-        assert!(reject_cmd("tgbot:rj1", "add", "没这个话题", false).is_err(), "an unknown topic");
-        assert!(reject_cmd("tgbot:rj1", "add", "--all", false).is_err(), "no batch");
-        assert!(reject_cmd("tgbot:rj1", "add", "其他 --owner 没这个", false).is_err(), "an unknown owner");
-        assert!(reject_cmd("tgbot:rj1", "add", "其他 --lock", false).unwrap_err().contains("只能由 Yao"));
-        // one topic, no owner: Yao's words exactly, nothing handed over; the sender goes on
-        let l = reject_cmd("tgbot:rj1", "add", "其他", false).unwrap();
-        assert!(l.contains("「其他」") && l.contains("无新负责人"), "{l}");
-        assert_eq!(relay("tgbot:rj2", "专注", "打扰一下").unwrap_err(), "对方Agent处于专注模式，拒绝接收消息，请自行决策");
-        assert!(relay("tgbot:rj2", "专注", "看图 ![x](/nonexistent.png)").is_err(), "with a file mark too");
+        // always one named topic; never several or all at once
+        assert_eq!(reject_cmd("tgbot:rj1", "status", "", false).unwrap_err(), text::REJECT_NO_TARGET);
+        assert!(reject_cmd("tgbot:rj1", "status", "专注 话题", false).unwrap().contains("没有开启"));
+        for (w, r) in [("on", "--all"), ("on", "*"), ("on", "all"), ("off", "* --approved-by-user"), ("on", "没这个话题"), ("on", "专注 话题 --allow 没这个"),
+                       ("on", "专注 话题 --owner 没这个"), ("allow", "专注 话题"), ("clear", "")] {
+            assert!(reject_cmd("tgbot:rj1", w, r, false).is_err(), "{w} {r}");
+        }
+        assert!(store::state("reject").as_object().is_none_or(|o| o.is_empty()));
+        assert!(reject_cmd("tgbot:rj1", "on", "专注 话题 --lock", false).unwrap_err().contains("只能由 Yao"));
+        // on, from another topic, with an allow list and no owner
+        let st = reject_cmd("tgbot:rj4", "on", "专注 话题 --allow 放行 话题", false).unwrap();
+        assert!(st.contains("拒收中") && st.contains("白名单：放行 话题") && st.contains("新负责人：无"), "{st}");
+        // not on the list: Yao's words exactly, nothing handed over; the sender goes on
+        assert_eq!(relay("tgbot:rj2", "专注 话题", "打扰一下").unwrap_err(), "对方Agent处于专注模式，拒绝接收消息，请自行决策");
+        assert!(relay("tgbot:rj2", "专注 话题", "看图 ![x](/nonexistent.png)").is_err(), "with a file mark too");
         assert!(sessions.lock().unwrap().get("tgbot:rj2").is_some_and(|s| !s.deleted && !s.hold && s.agent.is_none()), "the sender is not paused");
-        // any other topic still gets through
-        assert_eq!(relay("tgbot:rj3", "专注", "一般").as_deref(), Ok(text::relayed("专注").as_str()));
+        // on the list: it goes
+        assert_eq!(relay("tgbot:rj3", "专注 话题", "急事").as_deref(), Ok(text::relayed("专注 话题").as_str()));
         wait(&|| queue_get("tgbot:rj1").len() == 1);
-        // with a new owner, set from another topic with --for
-        reject_cmd("tgbot:rj4", "add", "其他 --owner 接手 --for 专注", false).unwrap();
-        assert_eq!(relay("tgbot:rj2", "专注", "再问").unwrap_err(), "对方Agent处于专注模式，拒绝接收消息，请自行决策；如需协同请联系新负责人「接手」");
-        assert!(relay("tgbot:rj2", "接手", "找新负责人").is_ok(), "only the topic that refuses");
-        assert!(!of(&got, "tgbot:rj1").iter().any(|m| m.contains("打扰") || m.contains("再问")), "nothing refused in the topic");
+        // other topics are not affected
+        assert!(relay("tgbot:rj2", "接手", "找别人").is_ok());
+        // a new owner; the allow list stays
+        reject_cmd("tgbot:rj1", "on", "专注 话题 --owner 接手", false).unwrap();
+        assert_eq!(relay("tgbot:rj2", "专注 话题", "再问").unwrap_err(), "对方Agent处于专注模式，拒绝接收消息，请自行决策；如需协同请联系新负责人「接手」");
+        assert!(relay("tgbot:rj3", "专注 话题", "还能发").is_ok());
+        // allow / unallow one topic (names with spaces on both sides)
+        assert!(reject_cmd("tgbot:rj1", "allow", "专注 话题 其他", false).unwrap().contains("放行 话题、其他"));
+        assert!(relay("tgbot:rj2", "专注 话题", "放行了").is_ok());
+        reject_cmd("tgbot:rj1", "unallow", "专注 话题 其他", false).unwrap();
+        assert!(relay("tgbot:rj2", "专注 话题", "又被拒").is_err());
+        wait(&|| queue_get("tgbot:rj1").len() == 3);
+        assert!(!of(&got, "tgbot:rj1").iter().any(|m| ["打扰", "再问", "又被拒"].iter().any(|x| m.contains(x))), "nothing refused in the topic");
         // the user's message always goes in
         handle(&sessions, &own, &tx, "tgbot:rj1", "你好", Src::User);
         assert_eq!(queue_get("tgbot:rj1")[0], ("你好".to_string(), true));
-        let l = reject_cmd("tgbot:rj1", "list", "", false).unwrap();
-        assert!(l.contains("新负责人「接手」") && l.contains("未锁定") && l.contains("已拒收 3 条"), "{l}");
+        // a schedule: not handed over
+        let local = store::now() as i64 + crate::web::offset();
+        let at = format!("{:02}:{:02}", local % 86400 / 3600, local % 3600 / 60);
+        let mut c = store::config(); c["params"]["schedules"] = json!(format!("{at}|专注 话题|早报")); store::set_config(&c);
+        store::set_state("schedules", json!({}));
+        scheduled(&sessions, &own, &tx);
+        assert!(!of(&got, "tgbot:rj1").iter().any(|m| m.contains("早报")));
+        assert_eq!(queue_get("tgbot:rj1").len(), 4, "not queued either");
+        let st = reject_cmd("tgbot:rj2", "status", "专注 话题", false).unwrap();
+        assert!(st.contains("已拦截：5 条") && st.contains("新负责人：「接手」"), "{st}");
         // kept in state.json: a restart keeps it
-        assert_eq!(store::load(&store::path("state.json"))["reject"]["tgbot:rj1"]["tgbot:rj2"]["name"], json!("其他"));
-        // taking it away: an agent needs the user's approval, and names the topic
-        assert_eq!(reject_cmd("tgbot:rj1", "rm", "其他", false).unwrap_err(), text::REJECT_NEEDS_APPROVAL);
-        assert!(reject_cmd("tgbot:rj1", "clear", "--approved-by-user", false).is_err(), "no clearing all at once");
-        assert!(reject_cmd("tgbot:rj1", "rm", "第三 --approved-by-user", false).is_err(), "not refused");
-        assert!(reject_cmd("tgbot:rj1", "rm", "其他 --approved-by-user", false).unwrap().contains("已解除对「其他」"));
-        assert!(relay("tgbot:rj2", "专注", "现在可以了").is_ok());
-        // the user locks one in Telegram: the agent cannot change or take it away, he can
-        handle(&sessions, &own, &tx, "tgbot:rj1", "/exterior_reject add 其他 --lock", Src::User);
-        assert_eq!(reject::rule("tgbot:rj1", "tgbot:rj2").unwrap()["lock"], json!(true));
+        assert_eq!(store::load(&store::path("state.json"))["reject"]["tgbot:rj1"]["owner"], json!("接手"));
+        // turning it off: an agent needs the user's approval
+        assert_eq!(reject_cmd("tgbot:rj1", "off", "专注 话题", false).unwrap_err(), text::REJECT_NEEDS_APPROVAL);
+        assert!(reject_cmd("tgbot:rj1", "off", "专注 话题 --approved-by-user", false).unwrap().contains("已关闭拒收"));
+        assert!(reject_cmd("tgbot:rj1", "off", "专注 话题 --approved-by-user", false).is_err(), "not on");
+        assert!(relay("tgbot:rj2", "专注 话题", "现在可以了").is_ok());
+        // the user, in Telegram (the topic itself when not named), locks it: no agent changes or ends it, he can
+        handle(&sessions, &own, &tx, "tgbot:rj1", "/exterior_reject on --lock", Src::User);
+        assert_eq!(reject::get("tgbot:rj1").unwrap()["lock"], json!(true));
         wait(&|| of(&got, "tgbot:rj1").iter().any(|m| m.contains("Yao 已锁定")));
-        assert!(reject_cmd("tgbot:rj1", "add", "其他 --owner 接手", false).unwrap_err().contains("锁定"));
-        assert!(reject_cmd("tgbot:rj1", "rm", "其他 --approved-by-user", false).unwrap_err().contains("锁定"));
-        handle(&sessions, &own, &tx, "tgbot:rj1", "/exterior_reject rm 其他", Src::User);
-        assert!(reject::rules("tgbot:rj1").is_empty());
+        for (w, r) in [("off", "专注 话题 --approved-by-user"), ("allow", "专注 话题 其他"), ("on", "专注 话题 --owner 接手")] {
+            assert!(reject_cmd("tgbot:rj1", w, r, false).unwrap_err().contains("锁定"), "{w} {r}");
+        }
+        handle(&sessions, &own, &tx, "tgbot:rj1", "/exterior_reject off", Src::User);
+        assert!(reject::get("tgbot:rj1").is_none());
+        let mut c = store::config(); c["params"]["schedules"] = Value::Null; store::set_config(&c);
         *CORE.lock().unwrap() = None;
     }
 
