@@ -45,6 +45,7 @@ pub fn commands_head(agent: &str, kind: &str, n: usize, page: usize, pages: usiz
     let p = if pages > 1 { format!("，第 {page}/{pages} 页") } else { String::new() };
     format!("{agent}（{kind}）的命令，共 {n} 条{p}。点按钮即原样发出；不在列表里的命令手动输入也照样转发。")
 }
+pub const MENU_REJECT: &str = "exterior · 拒收其他话题、盯群和定时消息（on / off / status）";
 pub const MENU_ACCOUNT: &str = "exterior · 换一个 claude 账号继续当前会话";
 pub fn choose_account(cur: &str, age_min: u64) -> String { format!("当前账号 {cur}。选择要换到的账号（用量是 {age_min} 分钟前的数据）：") }
 pub const NO_ACCOUNTS: &str = "没有其他可用的 claude 账号。";
@@ -468,6 +469,13 @@ exterior unwatch <会话ID或名字 | --all [来源]>：不再盯。
 exterior schedule list：带编号列出全部。exterior schedule rm <编号>：删除。
   不要用 cron、launchd 或会话内的定时工具。"),
     ("usage", "exterior usage [5h|24h|7d]：各订阅当前的额度窗口，以及这段时间各话题、各订阅用了多少。"),
+    ("reject", "exterior reject on [--allow <话题1,话题2>] [--reason <原因>] [--topic <话题>]：本话题（或 --topic 指定的话题）开始拒收，专心处理手头的事。
+  拒收期间：其他话题的 exterior send 不送达，发送方会收到「对方正在拒收」的错误；定时消息当天跳过；盯的会话的新消息先攒着（最多 300 条），关闭拒收后一并交给你。
+  Yao 本人的消息照常送达；--allow 列出的话题照常送达（多个用逗号隔开）。再次 on 可改放行名单和原因。
+exterior reject off [--topic <话题>]：关闭拒收，恢复接收；拒收前已排队的消息接着送达。
+exterior reject 或 exterior reject status [--topic <话题>]：看拒收状态、放行名单、原因和拒收次数。
+  Telegram 话题里发 /exterior_reject on|off|status 也可以（同样的参数）。
+  例：exterior reject on --allow wxbrief,exterior --reason 处理 wxbrief 故障"),
 ];
 
 pub fn help(cmd: &str) -> String {
@@ -727,5 +735,37 @@ mod mention_tests {
         assert!(help("").contains("exterior topic open"));
         assert!(help("unwatch").starts_with("exterior watch"));
         assert!(help("nope").starts_with("没有命令"));
+    }
+}
+
+pub const REJECT_USAGE: &str = "用法：exterior reject on [--allow <话题1,话题2>] [--reason <原因>] [--topic <话题>] | exterior reject off [--topic <话题>] | exterior reject [status] [--topic <话题>]";
+pub const REJECT_NO_TOPIC: &str = "exterior 不认识当前话题（exterior reject 要在 exterior 启动的 agent 中运行，或用 --topic <话题> 指定）";
+/// What the sender of a refused `exterior send` is told.
+pub fn rejected(to: &str, reason: &str) -> String {
+    let why = if reason.trim().is_empty() { String::new() } else { format!("（原因：{}）", reason.trim()) };
+    format!("对方话题「{to}」当前处于拒收状态{why}，消息未送达，请稍后再发")
+}
+fn reject_counts(r: &serde_json::Value) -> String {
+    let c = |k: &str| r["counts"][k].as_u64().unwrap_or(0);
+    let mut parts = vec![format!("send {} 条", c("send") + c("relay")), format!("定时 {} 条", c("schedule")), format!("盯群消息 {} 条", c("watch"))];
+    if c("watch_dropped") > 0 { parts.push(format!("其中超出上限丢弃 {} 条", c("watch_dropped"))); }
+    parts.join("，")
+}
+/// `exterior reject status` (and what on says).
+pub fn reject_status(name: &str, r: Option<&serde_json::Value>, (held, queued): (usize, usize)) -> String {
+    let Some(r) = r else { return format!("「{name}」未开启拒收，消息照常接收。") };
+    let allow: Vec<&str> = r["allow"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+    let reason = r["reason"].as_str().filter(|x| !x.trim().is_empty()).unwrap_or("未写");
+    format!("「{name}」拒收中（自 {} 起，原因：{reason}）。\n放行：Yao 本人{}。\n已拒收：{}。\n暂存：盯群消息 {held} 条，拒收前已排队的消息 {queued} 条（关闭拒收后交给 agent）。\n关闭：exterior reject off",
+        crate::web::fmt_time(r["since"].as_u64().unwrap_or(0)),
+        if allow.is_empty() { String::new() } else { format!("、{}", allow.join("、")) }, reject_counts(r))
+}
+pub fn reject_unknown(names: &[String]) -> String {
+    if names.is_empty() { String::new() } else { format!("\n注意：当前没有名为「{}」的话题，放行名单按名字匹配，请核对。", names.join("」「")) }
+}
+pub fn reject_off(name: &str, old: Option<&serde_json::Value>, (held, queued): (usize, usize)) -> String {
+    match old {
+        None => format!("「{name}」本来就没有开启拒收。"),
+        Some(r) => format!("「{name}」已关闭拒收，恢复接收。拒收期间：{}。暂存的盯群消息 {held} 条、排队消息 {queued} 条接着交给 agent。", reject_counts(r)),
     }
 }

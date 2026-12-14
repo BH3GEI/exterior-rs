@@ -1,7 +1,7 @@
 //! Every Telegram topic the user creates is a session. Messages in → the topic's agent; the agent's answer → the topic.
 use crate::agents::{self, Agent, Ev, Kind, Spec};
 use crate::text::{self, status as st};
-use crate::{brief, params, store};
+use crate::{brief, params, reject, store};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -54,6 +54,28 @@ fn queue_pop(chat: &str) -> Option<(String, bool)> {
     let e = q.remove(0);
     queue_set(chat, &q);
     Some(e)
+}
+
+/// exterior reject on: the others' messages already in the queue (relays, watch batches, schedules) are put aside
+/// (note "reject_held"), so only the user's and the allowed ones go meanwhile; off: they go back, after those.
+fn queue_hold(chat: &str) -> usize {
+    let (keep, put): (Vec<_>, Vec<_>) = queue_get(chat).into_iter().partition(|e| e.1);
+    if put.is_empty() { return 0; }
+    let mut held = queue_held(chat);
+    held.extend(put.iter().map(|e| e.0.clone()));
+    store::note_set(chat, "reject_held", json!(held));
+    queue_set(chat, &keep);
+    put.len()
+}
+fn queue_held(chat: &str) -> Vec<String> { store::note(chat)["reject_held"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)).collect() }
+fn queue_unhold(chat: &str) -> usize {
+    let held = queue_held(chat);
+    if held.is_empty() { return 0; }
+    let mut q = queue_get(chat);
+    q.extend(held.iter().map(|m| (m.clone(), false)));
+    queue_set(chat, &q);
+    store::note_set(chat, "reject_held", Value::Null);
+    held.len()
 }
 
 /// The running turn is over: the next queued message goes to the agent (in its own thread: handle may wait for a
@@ -467,6 +489,7 @@ pub fn watch(from: &str, chat: &str, on: bool) -> Result<String, String> {
         let tid = if want.is_empty() { from.to_string() } else {
             sessions.lock().unwrap().values().find(|t| !t.deleted && (t.name == want || t.tid == want)).map(|t| t.tid.clone()).ok_or_else(|| text::relay_to_unknown(&want, ""))?
         };
+        if tid != from && reject::on(&tid) { return Err(text::rejected(&want, reject::get(&tid).and_then(|r| r["reason"].as_str().map(String::from)).as_deref().unwrap_or(""))); }
         let n = flush_now(&tid);
         store::log(&format!("{from}: watch flush {tid}: {n}"));
         return Ok(text::watch_flushed(if want.is_empty() { None } else { Some(want.as_str()) }, n));
@@ -598,6 +621,31 @@ fn pend_save() {
     store::set_state("watch_pend", Value::Object(v));
 }
 
+/// One watched message for a topic's batch; for a topic that refuses (exterior reject) the batch is kept, at most
+/// reject::HOLD_MAX, the oldest going first. How many went.
+fn pend_add(tid: &str, name: String, line: String, now: u64, refusing: bool) -> usize {
+    pend(|p| {
+        let e = p.entry(tid.to_string()).or_insert_with(|| Pend { lines: vec![], first: now, at: now });
+        e.lines.push((name, line));
+        e.at = now;
+        let cut = if refusing { e.lines.len().saturating_sub(reject::HOLD_MAX) } else { 0 };
+        e.lines.drain(..cut);
+        cut
+    })
+}
+
+/// The batches due now, taken out: by default once the chat is quiet for a moment (at most WATCH_MAX); with --batch
+/// everything that came within it. A topic that refuses gets none.
+fn pend_due(batch: &HashMap<String, u64>, refusing: &HashSet<String>, now: u64) -> Vec<(String, Vec<(String, String)>)> {
+    pend(|p| {
+        let due: Vec<String> = p.iter().filter(|(t, _)| !refusing.contains(*t)).filter(|(t, e)| match batch.get(*t) {
+            Some(b) => now >= e.first + b,
+            None => now >= e.at + WATCH_QUIET.as_secs() || now >= e.first + WATCH_MAX.as_secs(),
+        }).map(|(t, _)| t.clone()).collect();
+        due.into_iter().filter_map(|t| p.remove(&t).map(|e| (t, e.lines))).collect()
+    })
+}
+
 /// `exterior watch --flush`: the topic's gathered batch, taken out now; how many messages it had.
 fn flush_now(tid: &str) -> usize {
     let taken = pend(|m| m.remove(tid));
@@ -636,6 +684,8 @@ fn watcher(sessions: Sessions, own: Own, tx: Sender<Ev>) {
         // --flush: at once
         let flushed: Vec<(String, Vec<(String, String)>)> = std::mem::take(&mut *READY.lock().unwrap());
         for (tid, lines) in flushed { deliver(&tid, &lines); }
+        // topics that refuse (exterior reject): their batches wait
+        let refusing: HashSet<String> = store::state("reject").as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
         // topic → its watch entries (chat ids, "all", "all:<source>"); and how long its batches gather, if set
         let mut watched: Vec<(String, Vec<String>)> = vec![];
         let mut batch: HashMap<String, u64> = HashMap::new();
@@ -655,6 +705,7 @@ fn watcher(sessions: Sessions, own: Own, tx: Sender<Ev>) {
             Ok(v) => {
                 let now = store::now();
                 let mut got = false;
+                let mut held: HashMap<String, u64> = HashMap::new();
                 for m in v.as_array().into_iter().flatten() {
                     last = last.max(m["id"].as_u64().unwrap_or(0));
                     let (chat, source) = (m["chat"].as_str().unwrap_or(""), m["source"].as_str().unwrap_or(""));
@@ -662,25 +713,21 @@ fn watcher(sessions: Sessions, own: Own, tx: Sender<Ev>) {
                     let out = format!("-{chat}");
                     for (tid, _) in watched.iter().filter(|(_, l)| !l.contains(&out) && l.iter().any(|e| watch_covers(e, chat, source))) {
                         let name = m["chat_name"].as_str().filter(|n| !n.is_empty()).unwrap_or(chat).to_string();
-                        pend(|p| { let e = p.entry(tid.clone()).or_insert_with(|| Pend { lines: vec![], first: now, at: now }); e.lines.push((name, watch_line(m))); e.at = now; });
+                        let cut = pend_add(tid, name, watch_line(m), now, refusing.contains(tid));
+                        if refusing.contains(tid) { *held.entry(tid.clone()).or_default() += 1; reject::count(tid, "watch_dropped", cut as u64); }
                         got = true;
                     }
                 }
                 // what was read is kept before the mark moves past it
                 if got { pend_save(); }
+                for (tid, n) in held { reject::count(&tid, "watch", n); }
             }
             Err(_) => std::thread::sleep(params::secs("reconnect_s")),
         }
         store::set_state("watch_after", json!(last));
         // default: once the chat is quiet for a moment (at most WATCH_MAX); with --batch: everything that came within it
         let now = store::now();
-        let ready: Vec<(String, Vec<(String, String)>)> = pend(|p| {
-            let due: Vec<String> = p.iter().filter(|(t, e)| match batch.get(*t) {
-                Some(b) => now >= e.first + b,
-                None => now >= e.at + WATCH_QUIET.as_secs() || now >= e.first + WATCH_MAX.as_secs(),
-            }).map(|(t, _)| t.clone()).collect();
-            due.into_iter().filter_map(|t| p.remove(&t).map(|e| (t, e.lines))).collect()
-        });
+        let ready = pend_due(&batch, &refusing, now);
         if !ready.is_empty() { pend_save(); }
         for (tid, lines) in ready { deliver(&tid, &lines); }
     }
@@ -886,6 +933,14 @@ pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
     // a name no topic has is an error, with the names close to it: nothing is sent anywhere by guess
     let target = target.or_else(|| to.contains(':').then(|| to.to_string())).ok_or_else(|| text::relay_to_unknown(to, &near_names(to, &names).join("、")))?;
     if body.trim().is_empty() { return Err(text::RELAY_EMPTY.into()); }
+    // a topic that refuses (exterior reject): nothing is sent, the sender is told so
+    let to_name = sessions.lock().unwrap().get(&target).filter(|t| !t.deleted).map(|t| t.name.clone());
+    if let Some(to_name) = to_name {
+        if let Some(r) = reject::refuses(&target, "send", &[name.as_str(), from]) {
+            store::log(&format!("relay {name} -> {to_name}: refused (reject)"));
+            return Err(text::rejected(&to_name, r["reason"].as_str().unwrap_or("")));
+        }
+    }
     let own: Own = Arc::new(Mutex::new(HashSet::new()));
     // a file mark whose file is not there is text (an example of the syntax, say): it goes as it was written. Files
     // that cannot go are said at the end; the rest of the message still goes
@@ -925,6 +980,44 @@ pub fn relay(from: &str, to: &str, body: &str) -> Result<String, String> {
     store::log(&format!("relay {name} -> {to}"));
     if !failed.is_empty() { return Err(text::relay_files_failed(to, &failed.join("；"))); }
     Ok(text::relayed(to))
+}
+
+/// `exterior reject [on|off|status] [--allow 话题,…] [--reason 原因] [--topic 话题]` (and /exterior_reject in a topic):
+/// the topic (the one asking, or --topic) refuses other topics' messages, watch batches and schedules, or no longer.
+pub fn reject_cmd(from: &str, what: &str, rest: &str) -> Result<String, String> {
+    let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+    let (action, allow, reason, topic) = reject::parse(what, rest)?;
+    let (tid, name, names) = {
+        let ss = sessions.lock().unwrap();
+        let names: Vec<String> = ss.values().filter(|t| !t.deleted).map(|t| t.name.clone()).collect();
+        let t = match &topic {
+            Some(w) => ss.values().find(|t| !t.deleted && (t.name == *w || t.tid == *w)).ok_or_else(|| text::relay_to_unknown(w, &near_names(w, &names).join("、")))?,
+            None => ss.get(from).filter(|s| !s.deleted).ok_or_else(|| text::REJECT_NO_TOPIC.to_string())?,
+        };
+        (t.tid.clone(), t.name.clone(), names)
+    };
+    // (watched chats' messages kept, others' messages put aside from the queue)
+    let held = || (pend(|m| m.get(&tid).map(|p| p.lines.len()).unwrap_or(0)), queue_held(&tid).len());
+    match action.as_str() {
+        "on" => {
+            let allow = allow.unwrap_or_default();
+            let unknown: Vec<String> = allow.iter().filter(|a| !names.contains(a)).cloned().collect();
+            let r = reject::set(&tid, &allow, reason.as_deref().unwrap_or(""));
+            let put = queue_hold(&tid);
+            store::log(&format!("{name}: reject on (allow {allow:?}, {put} queued put aside) by {from}"));
+            Ok(format!("{}{}", text::reject_status(&name, Some(&r), held()), text::reject_unknown(&unknown)))
+        }
+        "off" => {
+            let was = held();
+            let old = reject::clear(&tid);
+            let back = queue_unhold(&tid);
+            store::log(&format!("{name}: reject off ({back} queued back) by {from}"));
+            // what waited in its queue goes on; its watch batch goes at the watcher's next turn
+            if let Some((own, tx)) = CORE.lock().unwrap().clone() { dispatch_next(&sessions, &own, &tx, &tid); }
+            Ok(text::reject_off(&name, old.as_ref(), was))
+        }
+        _ => Ok(text::reject_status(&name, reject::get(&tid).as_ref(), held())),
+    }
 }
 
 /// The topic was deleted in Telegram: close the session, delete nothing.
@@ -1077,6 +1170,7 @@ pub fn build_menu() -> Result<usize, String> {
     cmds.push(json!({"command": format!("{OWN}exit"), "description": text::MENU_EXIT}));
     cmds.push(json!({"command": format!("{OWN}agent"), "description": text::MENU_AGENT}));
     if has(Kind::Claude) { cmds.push(json!({"command": format!("{OWN}account"), "description": text::MENU_ACCOUNT})); }
+    cmds.push(json!({"command": format!("{OWN}reject"), "description": text::MENU_REJECT}));
     let n = cmds.len();
     brief::post("/api/bots/commands", json!({"commands": cmds})).map_err(|(c, v)| format!("{c} {v}"))?;
     store::set_state("menu", Value::Object(map));
@@ -1608,7 +1702,10 @@ fn run(sessions: Sessions) {
                         let ss = s2.lock().unwrap();
                         let Some(s) = ss.get(&c2) else { return };
                         let names: Vec<&str> = ss.values().map(|t| t.name.as_str()).collect();
-                        if relayed_from(&text, &s.name, &names).is_none() { return; }
+                        let Some(who) = relayed_from(&text, &s.name, &names) else { return };
+                        // sent to the topic some other way than exterior send (through brief): refused the same way
+                        let who_tid = ss.values().find(|t| t.name == who).map(|t| t.tid.clone()).unwrap_or_default();
+                        if reject::refuses(&c2, "relay", &[who, who_tid.as_str()]).is_some() { store::log(&format!("{who} -> {}: refused (reject)", s.name)); return; }
                         s.name.clone()
                     };
                     if let Some((who, body)) = relay_split(&text) {
@@ -2043,6 +2140,8 @@ fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
         store::set_state("schedules", fired.clone());
         let tid = sessions.lock().unwrap().values().find(|s| !s.deleted && s.name == topic).map(|s| s.tid.clone());
         let Some(tid) = tid else { store::log(&format!("schedule: no topic named {topic}")); continue };
+        // a topic that refuses (exterior reject): today's is skipped
+        if reject::refuses(&tid, "schedule", &[]).is_some() { store::log(&format!("schedule -> {topic}: skipped (reject)")); continue; }
         store::log(&format!("schedule -> {topic}: {}", content.chars().take(60).collect::<String>()));
         send(own, sessions, &tid, &text::sys(&text::scheduled(&content)));
         // a scheduled turn is a turn like any other: an idle compaction may follow it (some topics have no other)
@@ -2280,6 +2379,19 @@ fn agent_names(dev: &str) -> Vec<String> {
 }
 
 fn handle(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, msg: &str, src: Src) {
+    // /exterior_reject [on|off|status …] from the user: answered here, the agent and its turn are left alone
+    if src.user() {
+        let t = msg.trim();
+        let head = t.split_whitespace().next().unwrap_or("");
+        if head == format!("/{OWN}reject") {
+            let words: Vec<&str> = t[head.len()..].split_whitespace().collect();
+            let (what, rest) = match words.first() { Some(w) if !w.starts_with("--") => (*w, words[1..].join(" ")), _ => ("status", words.join(" ")) };
+            store::log(&format!("<- {chat}: {}", t.chars().take(80).collect::<String>()));
+            let r = reject_cmd(chat, what, &rest).unwrap_or_else(|e| e);
+            send(own, sessions, chat, &text::sys(&r));
+            return;
+        }
+    }
     let mut src = src;
     let mut plain = false;
     let mut kick = false;
@@ -3106,6 +3218,90 @@ mod lane_tests {
         let (tx, rx) = channel();
         { let (s, t) = (sessions.clone(), tx.clone()); std::thread::spawn(move || output(rx, s, Arc::new(Mutex::new(HashSet::new())), t)); }
         (sessions, tx)
+    }
+
+    #[test]
+    fn reject_keeps_others_out() {
+        let _g = store::TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir();
+        let got: Got = Arc::default();
+        let port = fake_brief(&got);
+        store::set_config(&json!({"brief": {"url": format!("http://127.0.0.1:{port}"), "key": crate::crypt::seal("k")},
+            "params": {"tg_gap_ms": "0", "merge_s": "0", "pause_ms": "0"},
+            "devices": [{"name": "here", "host": "local", "infra": dir.join("no-knowledge").display().to_string()}]}));
+        store::set_state("reject", json!({}));
+        let (sessions, tx) = topics(&dir, &[("tgbot:rj1", false), ("tgbot:rj2", false), ("tgbot:rj3", false)]);
+        for (t, n) in [("tgbot:rj1", "专注"), ("tgbot:rj2", "其他"), ("tgbot:rj3", "wxbrief")] { sessions.lock().unwrap().get_mut(t).unwrap().name = n.into(); }
+        // its turn is held: whatever reaches it waits in the queue, where it can be seen
+        sessions.lock().unwrap().get_mut("tgbot:rj1").unwrap().hold = true;
+        let own: Own = Arc::default();
+        *CORE.lock().unwrap() = Some((own.clone(), tx.clone()));
+        // a relay queued before: put aside while it refuses, back after
+        queue_set("tgbot:rj1", &[("Yao 的".into(), true), ("其他 → 早先的".into(), false)]);
+        assert!(reject_cmd("tgbot:rj1", "status", "").unwrap().contains("未开启"));
+        assert!(reject_cmd("", "status", "").is_err(), "no topic, no --topic");
+        let r = reject_cmd("tgbot:rj1", "on", "--allow wxbrief,没这个 --reason 修故障").unwrap();
+        assert!(r.contains("拒收中") && r.contains("修故障") && r.contains("wxbrief") && r.contains("没这个"), "{r}");
+        assert_eq!(queue_get("tgbot:rj1"), vec![("Yao 的".to_string(), true)]);
+        assert_eq!(queue_held("tgbot:rj1"), vec!["其他 → 早先的".to_string()]);
+        // another topic's send: refused, with a clear answer, nothing handed over or sent
+        let before = got.lock().unwrap().len();
+        let e = relay("tgbot:rj2", "专注", "打扰一下").unwrap_err();
+        assert_eq!(e, text::rejected("专注", "修故障"));
+        assert!(e.contains("拒收") && e.contains("未送达"));
+        // (with a file mark, too)
+        assert!(relay("tgbot:rj2", "专注", "看图 ![x](/nonexistent.png)").is_err());
+        // an allowed one goes (its turn runs: queued)
+        assert_eq!(relay("tgbot:rj3", "专注", "急事").as_deref(), Ok(text::relayed("专注").as_str()));
+        wait(&|| queue_get("tgbot:rj1").len() == 2);
+        assert_eq!(queue_get("tgbot:rj1")[1], ("wxbrief → 急事".to_string(), false));
+        wait(&|| got.lock().unwrap().len() > before);
+        assert!(!of(&got, "tgbot:rj1").iter().any(|m| m.contains("打扰")), "nothing of the refused one in the topic");
+        // the user's message always goes in (here: queued, first, as his)
+        handle(&sessions, &own, &tx, "tgbot:rj1", "你好", Src::User);
+        assert_eq!(queue_get("tgbot:rj1")[1], ("你好".to_string(), true));
+        // from another topic, --flush of its watch batch is refused; its own is not
+        assert!(watch("tgbot:rj2", "--flush 专注", true).is_err());
+        assert!(watch("tgbot:rj1", "--flush", true).is_ok());
+        // a schedule: skipped, nothing said in the topic
+        let local = store::now() as i64 + crate::web::offset();
+        let at = format!("{:02}:{:02}", local % 86400 / 3600, local % 3600 / 60);
+        let mut c = store::config(); c["params"]["schedules"] = json!(format!("{at}|专注|早报")); store::set_config(&c);
+        store::set_state("schedules", json!({}));
+        scheduled(&sessions, &own, &tx);
+        assert!(!of(&got, "tgbot:rj1").iter().any(|m| m.contains("早报")));
+        // watched chats: kept for it (at most HOLD_MAX, the oldest go), none due while it refuses
+        let refusing: HashSet<String> = ["tgbot:rj1".to_string()].into();
+        pend(|p| { p.remove("tgbot:rj1"); });
+        let now = store::now();
+        let cut: usize = (0..reject::HOLD_MAX + 5).map(|i| pend_add("tgbot:rj1", "群".into(), format!("l{i}"), now, true)).sum();
+        assert_eq!(cut, 5);
+        assert!(pend_due(&HashMap::new(), &refusing, now + 1000).iter().all(|(t, _)| t != "tgbot:rj1"));
+        let st = reject_cmd("tgbot:rj2", "status", "--topic 专注").unwrap();
+        assert!(st.contains("send 2 条") && st.contains("定时 1 条") && st.contains(&format!("盯群消息 {} 条", reject::HOLD_MAX)) && st.contains("排队的消息 1 条"), "{st}");
+        // kept in state.json: a restart keeps it
+        assert!(store::load(&store::path("state.json"))["reject"]["tgbot:rj1"].is_object());
+        // off (here from another topic, with --topic): the put-aside relay is back in the queue, the batch due again
+        let off = reject_cmd("tgbot:rj2", "off", "--topic 专注").unwrap();
+        assert!(off.contains("已关闭拒收"), "{off}");
+        assert!(!reject::on("tgbot:rj1"));
+        assert_eq!(queue_get("tgbot:rj1").last().cloned(), Some(("其他 → 早先的".to_string(), false)));
+        assert!(store::note("tgbot:rj1")["reject_held"].is_null());
+        let due = pend_due(&HashMap::new(), &HashSet::new(), now + 1000);
+        let lines = &due.iter().find(|(t, _)| t == "tgbot:rj1").unwrap().1;
+        assert_eq!((lines.len(), lines[0].1.as_str()), (reject::HOLD_MAX, "l5"));
+        assert!(relay("tgbot:rj2", "专注", "现在可以了").is_ok());
+        // in Telegram: /exterior_reject from the user, answered by exterior; from anyone else it is no command
+        handle(&sessions, &own, &tx, "tgbot:rj3", "/exterior_reject on --reason 测试", Src::User);
+        assert!(reject::on("tgbot:rj3"));
+        wait(&|| of(&got, "tgbot:rj3").iter().any(|m| m.contains("拒收中")));
+        handle(&sessions, &own, &tx, "tgbot:rj3", "/exterior_reject", Src::User);
+        wait(&|| of(&got, "tgbot:rj3").iter().filter(|m| m.contains("拒收中")).count() >= 2);
+        handle(&sessions, &own, &tx, "tgbot:rj3", "/exterior_reject off", Src::User);
+        assert!(!reject::on("tgbot:rj3"));
+        assert!(reject_cmd("tgbot:rj3", "off", "").unwrap().contains("本来就没有"));
+        let mut c = store::config(); c["params"]["schedules"] = Value::Null; store::set_config(&c);
+        *CORE.lock().unwrap() = None;
     }
 
     #[test]

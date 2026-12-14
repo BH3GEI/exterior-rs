@@ -8,6 +8,7 @@ mod hub;
 mod infra;
 mod params;
 mod prompt;
+mod reject;
 mod store;
 mod text;
 mod usage;
