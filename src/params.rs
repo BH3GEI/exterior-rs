@@ -40,6 +40,7 @@ pub const PARAMS: &[Param] = &[
     Param { key: "merge_s", label: "同一话题多少秒内说的话合并成一条发送", default: "10" },
     Param { key: "tg_gap_ms", label: "向 Telegram 发送、编辑消息的最短间隔（毫秒）；所有话题共用一个队列，避免限流", default: "3000" },
     Param { key: "ask_timeout_s", label: "等待 agent 响应请求的时间（秒）", default: "30" },
+    Param { key: "start_timeout_s", label: "agent 启动握手（初始化、续接或新建会话）等待的时间（秒）；续接大会话时 agent 要先读完整个会话", default: "120" },
     Param { key: "codex_ready_s", label: "等待 codex 就绪的时间（秒）", default: "40" },
     Param { key: "claude_thinking", label: "claude 的 --thinking-display（summarized 显示思考摘要；留空则不传）", default: "summarized" },
     Param { key: "limit_warn_pct", label: "订阅窗口用量达到多少百分比时提醒（codex）并标为接近上限", default: "90" },

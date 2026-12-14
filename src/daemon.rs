@@ -1316,6 +1316,8 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                     status_line(&mut lanes, &own, &sessions, &tid, &text::net_retrying(n, &agents::clip(e)), false);
                     // the second until it is carried on: others wait in the queue (the user's own message ends it)
                     set_hold(&sessions, &tid, true);
+                    let untouched = !worked && o.said.is_empty() && o.buf.trim().is_empty();
+                    let resend = store::note(&tid)["turn_msg"].as_str().filter(|m| untouched && !m.is_empty()).map(String::from).unwrap_or_else(|| text::NET_CONTINUE.to_string());
                     let (sessions, own, tx, t) = (sessions.clone(), own.clone(), tx.clone(), tid.clone());
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_secs(1));
@@ -1324,7 +1326,9 @@ fn output(rx: Receiver<Ev>, sessions: Sessions, own: Own, tx: Sender<Ev>) {
                             && sessions.lock().unwrap().get(&t).is_some_and(|s| !s.deleted && !s.pending);
                         let user = sessions.lock().unwrap().get(&t).is_some_and(|s| s.user);
                         set_hold(&sessions, &t, false);
-                        if go { handle(&sessions, &own, &tx, &t, text::NET_CONTINUE, Src::Queued(user)); }
+                        // a turn that never got going (the agent failed to start, say) has not seen the message:
+                        // it is sent again whole; one that got somewhere is told to carry on
+                        if go { handle(&sessions, &own, &tx, &t, &resend, Src::Queued(user)); }
                         else { dispatch_next(&sessions, &own, &tx, &t); }
                     });
                 } else {
@@ -1952,8 +1956,15 @@ fn agy_fork_cmd(src: &str, new: &str) -> String {
     format!(r#"base=""; for b in "$HOME/.gemini/antigravity-cli" $(find "$HOME" -maxdepth 1 -name '.agy*-home' 2>/dev/null | sed 's|$|/.gemini/antigravity-cli|'); do if [ -f "$b/conversations/{src}.db" ]; then base="$b"; break; fi; done; if [ -z "$base" ]; then echo "no agy conversation {src}" >&2; exit 3; fi; cd "$base" && {{ cp -c "conversations/{src}.db" "conversations/{new}.db" 2>/dev/null || cp "conversations/{src}.db" "conversations/{new}.db"; }} && if [ -f "conversations/{src}.db-wal" ]; then cp "conversations/{src}.db-wal" "conversations/{new}.db-wal"; fi && sqlite3 "conversations/{new}.db" "update trajectory_meta set cascade_id='{new}', trajectory_id='{t}'" && if [ -d "brain/{src}" ]; then cp -cR "brain/{src}" "brain/{new}" 2>/dev/null || cp -R "brain/{src}" "brain/{new}"; fi && if [ -f "annotations/{src}.pbtxt" ]; then cp "annotations/{src}.pbtxt" "annotations/{new}.pbtxt"; fi"#)
 }
 
+/// On the device: `dst` becomes a clone of folder `src` (APFS `cp -c`, or a reflink copy on Linux), else an empty
+/// folder: a plain copy of a big folder would take the room clones are meant to save.
+fn clone_dir_cmd(src: &str, dst: &str) -> String {
+    let (s, d) = (crate::host::quote(src), crate::host::quote(dst));
+    format!("if [ -e {d} ]; then exit 0; fi; mkdir -p \"$(dirname {d})\" && {{ cp -cR {s} {d} 2>/dev/null || cp -a --reflink=always {s} {d} 2>/dev/null || {{ rm -rf {d}; mkdir -p {d}; }}; }}")
+}
+
 /// `topic open <name> --fork <源话题>`: a new topic that goes on from a copy of the source topic's session, on its
-/// device, in its folder, with its agent (model: `model`, else the source's). The source is not touched. claude
+/// device, in a folder of its own cloned from the source's, with its agent (model: `model`, else the source's). The source is not touched. claude
 /// copies with --fork-session at its first start; agy's conversation is copied on the device here. → (chat, link)
 pub fn fork_open(name: &str, src: &str, model: Option<&str>) -> Result<(String, String), String> {
     let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
@@ -1978,8 +1989,12 @@ pub fn fork_open(name: &str, src: &str, model: Option<&str>) -> Result<(String, 
     let err = |(c, v): (u16, Value)| format!("{c} {}", v["error"].as_str().or(v["message"].as_str()).map(String::from).unwrap_or_else(|| v.to_string()));
     let v = brief::post("/api/bots/user_topic", json!({"name": name})).map_err(err)?;
     let chat = v["chat"].as_str().filter(|c| !c.is_empty()).ok_or(text::NOT_READY)?.to_string();
+    // a folder of its own, not the source's: a clone of it where the file system makes clones (the files are all
+    // there and take no room; what either side changes stays its own); elsewhere an empty one, nothing copied
+    let dir = dir_for(&sdev, &chat, name);
+    let _ = crate::host::run(&dev, &clone_dir_cmd(&sdir, &dir), 180).map_err(|e| store::log(&format!("fork {src}: folder not cloned: {e}")));
     store::note_set(&chat, "device", json!(sdev));
-    store::note_set(&chat, "dir", json!(sdir));
+    store::note_set(&chat, "dir", json!(dir));
     store::note_set(&chat, "agent", json!(agent));
     store::note_set(&chat, "session", json!(session));
     if let Some(r) = n["resolved"].as_str() { store::note_set(&chat, "resolved", json!(r)); }
@@ -1987,7 +2002,7 @@ pub fn fork_open(name: &str, src: &str, model: Option<&str>) -> Result<(String, 
     if kind == Kind::Claude { store::note_set(&chat, "fork_session", json!(true)); }
     store::note_set(&chat, "from", json!(format!("fork:{}", n["name"].as_str().unwrap_or(src))));
     // the timed refresh may have taken it on already, on the default device
-    if let Some(t) = sessions.lock().unwrap().get_mut(&chat) { t.dev = sdev.clone(); t.dir = sdir.clone(); }
+    if let Some(t) = sessions.lock().unwrap().get_mut(&chat) { t.dev = sdev.clone(); t.dir = dir.clone(); }
     refresh(&sessions);
     store::log(&format!("fork {src} -> {name} ({chat}): {} session {session}", kind.name()));
     Ok((chat, v["link"].as_str().unwrap_or("").to_string()))
@@ -3015,6 +3030,11 @@ mod tests {
         let u = uuid();
         assert!(u.len() == 36 && u.chars().filter(|c| *c == '-').count() == 4);
         assert!(agy_fork_cmd("abc", "def").contains("cascade_id='def'"));
+        // an agent that does not answer in time (at start too) is tried again, not given up on
+        assert!(agents::transient(&text::no_response(120)));
+        assert!(!agents::transient("Authentication required"));
+        let c = clone_dir_cmd("/a/src x", "/a/new");
+        assert!(c.starts_with("if [ -e '/a/new' ]") && c.contains("cp -cR '/a/src x' '/a/new'") && c.contains("mkdir -p '/a/new'"));
     }
 
     #[test]

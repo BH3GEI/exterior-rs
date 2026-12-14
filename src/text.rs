@@ -455,7 +455,7 @@ const HELP: &[(&str, &str)] = &[
 exterior topic close <话题名或 tgbot:编号>：关闭话题。
 exterior topic agent <话题名> [设备/]<agent>：给话题换 agent（写设备名就搬到那台设备），上下文会转交。
 exterior topic model <话题名> <模型>：给话题换模型。
-exterior topic open <新话题名> --fork <源话题> [--model <模型>]：复制一个话题：新话题接着源话题的上下文往下做（同一 agent、设备、文件夹），源话题不受影响。目前支持 claude 和 agy。"),
+exterior topic open <新话题名> --fork <源话题> [--model <模型>]：复制一个话题：新话题接着源话题的上下文往下做（同一 agent 和设备），源话题不受影响；会话是独立副本，文件夹是源话题文件夹的克隆（文件都在、不占空间，各改各的；设备不支持克隆时是空文件夹，源文件按原路径读）。目前支持 claude 和 agy。"),
     ("draft", "exterior draft <会话ID或名字> <内容>：给微信或 Telegram 的某个会话写一条草稿，等 Yao 在 brief 页面确认后才发出。
 exterior draft list：列出草稿。exterior draft rm <编号>：撤回。"),
     ("watch", "exterior watch <会话ID或名字>：盯住一个会话（如微信群），有新消息时攒成一批交给你（以「群名 → …」开头），没有新消息不打扰。

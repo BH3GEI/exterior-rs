@@ -563,13 +563,16 @@ impl Agent {
         // the handshake runs in the background, so starting codex never holds anything up; messages wait in the queue
         let (c, tx, spec, thread, queue, busy, model, stdin) = (self.ctl(), self.tx.clone(), self.spec.clone(), self.thread.clone(), self.queue.clone(), self.busy.clone(), self.model.clone(), self.stdin.clone());
         std::thread::spawn(move || {
+            // the start handshake waits start_timeout_s, not ask_timeout_s: an agent reads the whole session it resumes
+            // before it answers, and a big one takes well over half a minute
+            let wait = params::num("start_timeout_s");
             let r = (|| -> Result<String, String> {
-                c.ask(|id| json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {"clientInfo": {"name": "exterior", "version": env!("CARGO_PKG_VERSION")}}}))?;
+                c.ask_for(|id| json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {"clientInfo": {"name": "exterior", "version": env!("CARGO_PKG_VERSION")}}}), wait)?;
                 put(&stdin, &json!({"jsonrpc": "2.0", "method": "initialized"}))?;
                 let mut params = match &spec.resume { Some(t) => json!({"threadId": t}), None => json!({}) };
                 for (k, v) in [("cwd", json!(spec.dir)), ("developerInstructions", json!(spec.prompt)), ("approvalPolicy", json!(params::get("codex_approval"))), ("sandbox", json!(params::get("codex_sandbox")))] { params[k] = v; }
                 let method = if spec.resume.is_some() { "thread/resume" } else { "thread/start" };
-                let r = c.ask(|id| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+                let r = c.ask_for(|id| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}), wait)?;
                 if let Some(e) = r["error"]["message"].as_str() { return Err(e.to_string()); }
                 r["result"]["thread"]["id"].as_str().map(String::from).ok_or(text::CODEX_NO_THREAD.into())
             })();
@@ -609,14 +612,15 @@ impl Agent {
         });
         let (c, tx, spec, thread, queue, busy, model, stdin, info) = (self.ctl(), self.tx.clone(), self.spec.clone(), self.thread.clone(), self.queue.clone(), self.busy.clone(), self.model.clone(), self.stdin.clone(), self.info.clone());
         std::thread::spawn(move || {
+            let wait = params::num("start_timeout_s");
             let r = (|| -> Result<String, String> {
-                c.ask(|id| rpc(id, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}})))?;
+                c.ask_for(|id| rpc(id, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}})), wait)?;
                 let mut r = Value::Null;
                 if let Some(id) = &spec.resume {
-                    r = c.ask(|i| rpc(i, "session/resume", agy_session(&spec.dir, &spec.prompt, Some(id))))?;
+                    r = c.ask_for(|i| rpc(i, "session/resume", agy_session(&spec.dir, &spec.prompt, Some(id))), wait)?;
                     if let Some(e) = r["error"]["message"].as_str() { let _ = tx.send(Ev::Note { tid: spec.tid.clone(), gen: spec.gen, text: text::agy_resume_failed(id, e) }); }
                 }
-                if r.is_null() || r["error"].is_object() { r = c.ask(|i| rpc(i, "session/new", agy_session(&spec.dir, &spec.prompt, None)))?; }
+                if r.is_null() || r["error"].is_object() { r = c.ask_for(|i| rpc(i, "session/new", agy_session(&spec.dir, &spec.prompt, None)), wait)?; }
                 if let Some(e) = r["error"]["message"].as_str() { return Err(e.to_string()); }
                 let res = &r["result"];
                 let sid = res["sessionId"].as_str().map(String::from).or(spec.resume.clone()).ok_or(text::AGY_NO_SESSION)?;
@@ -1458,7 +1462,8 @@ pub fn transient(e: &str) -> bool {
     let e = e.to_lowercase();
     const ACCOUNT: [&str; 14] = ["401", "403", "unauthorized", "forbidden", "authentication", "api key", "oauth", "log in", "login",
         "usage limit", "limit reached", "quota", "credit", "billing"];
-    const NET: [&str; 33] = ["econnreset", "etimedout", "econnrefused", "econnaborted", "epipe", "eai_again", "enotfound", "ehostunreach",
+    // "没有响应": exterior's own words for an agent that did not answer in time (text::no_response), at start or later
+    const NET: [&str; 34] = ["没有响应", "econnreset", "etimedout", "econnrefused", "econnaborted", "epipe", "eai_again", "enotfound", "ehostunreach",
         "enetunreach", "socket", "connection", "network", "timed out", "timeout", "fetch failed", "overloaded", "529", "500", "502",
         "503", "504", "internal server error", "bad gateway", "service unavailable", "stream disconnected", "reconnecting",
         "premature close", "other side closed", "no response", "upstream", "429", "rate limit", "too many requests"];
