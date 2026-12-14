@@ -91,7 +91,6 @@ pub fn agent_end(n: usize, last: Option<(&str, String, bool)>, rest: &str) -> St
 pub const THINKING: &str = "💭 思考";
 pub const STDERR: &str = "🖥 stderr";
 pub const STDOUT: &str = "🖥 stdout";
-pub const SUBAGENT: &str = "🤖 子 agent";
 pub const THINKING_HIDDEN: &str = "（模型没有给出思考内容）";
 pub fn event_title(kind: &str) -> String { format!("ℹ️ {kind}") }
 /// exterior's own notices, set apart from what the agent says: small grey text (a rich message footer).
@@ -455,7 +454,8 @@ const HELP: &[(&str, &str)] = &[
   不要用 subagent（Agent 工具、Workflow 等），也不要自己在后台起 agent（claude -p、codex exec、nohup 脚本等），要别的 agent 干活一律开话题。
 exterior topic close <话题名或 tgbot:编号>：关闭话题。
 exterior topic agent <话题名> [设备/]<agent>：给话题换 agent（写设备名就搬到那台设备），上下文会转交。
-exterior topic model <话题名> <模型>：给话题换模型。"),
+exterior topic model <话题名> <模型>：给话题换模型。
+exterior topic open <新话题名> --fork <源话题> [--model <模型>]：复制一个话题：新话题接着源话题的上下文往下做（同一 agent、设备、文件夹），源话题不受影响。目前支持 claude 和 agy。"),
     ("draft", "exterior draft <会话ID或名字> <内容>：给微信或 Telegram 的某个会话写一条草稿，等 Yao 在 brief 页面确认后才发出。
 exterior draft list：列出草稿。exterior draft rm <编号>：撤回。"),
     ("watch", "exterior watch <会话ID或名字>：盯住一个会话（如微信群），有新消息时攒成一批交给你（以「群名 → …」开头），没有新消息不打扰。
@@ -466,6 +466,7 @@ exterior watch --flush [话题]：把攒着的立刻交出。
 exterior unwatch <会话ID或名字 | --all [来源]>：不再盯。
   不要自己写轮询脚本或定时任务。"),
     ("schedule", "exterior schedule add <HH:MM> <话题名> <内容>：每天到点（旧金山时间）把内容交给该话题。
+exterior schedule add <HH:MM> <源话题> --fork <新话题名> [--model <模型>] <内容>：每天到点先复制源话题出一个新话题（名字里的 {date} 换成当天日期，如 Somnus-{date}），再把内容交给新话题。新话题做完要自己运行 exterior topic close 关掉。
 exterior schedule list：带编号列出全部。exterior schedule rm <编号>：删除。
   不要用 cron、launchd 或会话内的定时工具。"),
     ("usage", "exterior usage [5h|24h|7d]：各订阅当前的额度窗口，以及这段时间各话题、各订阅用了多少。"),
@@ -488,7 +489,11 @@ pub fn help(cmd: &str) -> String {
     HELP.iter().find(|(n, _)| *n == cmd).map(|(_, t)| t.to_string()).unwrap_or_else(|| format!("没有命令「{cmd}」。有：{names}"))
 }
 
-pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> [--agent <agent>] [--model <模型>] [--device <设备>] | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> [设备/]<agent> | exterior topic model <话题名> <模型>";
+pub fn fork_no_session(src: &str) -> String { format!("话题「{src}」还没有会话，没法复制") }
+pub fn fork_failed(src: &str, e: &str) -> String { format!("复制话题「{src}」的会话失败，没有开新话题：{e}") }
+pub fn fork_kind(kind: &str) -> String { format!("目前只能复制 claude 和 agy 的话题，这个话题是 {kind}") }
+pub const FORK_OPTS: &str = "--fork 复制出的话题沿用源话题的 agent 和设备，只能另配 --model";
+pub const TOPIC_USAGE: &str = "用法：exterior topic open <话题名> [--agent <agent>] [--model <模型>] [--device <设备>] | exterior topic open <新话题名> --fork <源话题> [--model <模型>] | exterior topic close <话题名或 tgbot:编号> | exterior topic agent <话题名> [设备/]<agent> | exterior topic model <话题名> <模型>";
 pub fn topic_exists(t: &str) -> String { format!("已有话题「{t}」，没有再开；换个名字，或用 exterior send {t} <任务> 交给它。") }
 pub fn topic_busy(t: &str) -> String { format!("「{t}」正在执行回合，没有切换；等它这一轮结束后再试。") }
 pub fn topic_agent_set(t: &str, a: &str) -> String { format!("「{t}」已切换到 {a}，上下文正在转交。") }

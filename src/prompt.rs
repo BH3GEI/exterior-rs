@@ -225,7 +225,35 @@ try {{
 
 const SEND_CMD: &str = "@echo off\r\nrem exterior send: runs exterior.ps1 next to this file (installed by exterior)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0exterior.ps1\" %*\r\n";
 
-/// Put the brief key, the exterior key and `exterior send` on a device.
+/// agy's subagent tools are stopped by a PreToolUse hook: agy has no switch for them that works with
+/// --dangerously-skip-permissions (and without that flag its own start text changes). Written by name into each agy
+/// account's hooks.json (~ and every ~/.agy*-home that agy has used): the same entry is replaced, never added again;
+/// other hooks stay; the file is written only when it changes; one it cannot read is left alone.
+pub const AGY_HOOK: &str = r#"import json, os, glob
+hook = {"PreToolUse": [{"matcher": "define_subagent|invoke_subagent|manage_subagents|swarm|run_workflow", "hooks": [{"type": "command", "command": "echo '{\"decision\":\"deny\",\"reason\":\"exterior 禁用内置 subagent：要别的 agent 干活请开话题（exterior help topic）\"}'", "timeout": 5}]}]}
+home = os.path.expanduser("~")
+for base in [home] + sorted(glob.glob(os.path.join(home, ".agy*-home"))):
+    if not os.path.isdir(os.path.join(base, ".gemini", "antigravity-cli")):
+        continue
+    d = os.path.join(base, ".gemini", "config")
+    p = os.path.join(d, "hooks.json")
+    try:
+        cur = json.load(open(p))
+    except FileNotFoundError:
+        cur = {}
+    except Exception:
+        continue
+    new = {k: v for k, v in cur.items() if k != "no-subagent"}
+    new["exterior-no-subagent"] = hook
+    if new != cur:
+        os.makedirs(d, exist_ok=True)
+        with open(p + ".tmp", "w") as f:
+            json.dump(new, f, ensure_ascii=False, indent=2)
+        os.replace(p + ".tmp", p)
+        print("hook written:", p)
+"#;
+
+/// Put the brief key, the exterior key and `exterior send` on a device; on one with agy, its no-subagent hook.
 pub fn install(dev: &Value) -> Result<(), String> {
     let root = root(dev);
     if root.is_empty() { return Err(text::NO_ROOT.into()); }
@@ -239,11 +267,43 @@ pub fn install(dev: &Value) -> Result<(), String> {
         host::write(dev, &format!("{}/exterior.ps1", bin_dir(dev)), &send_ps1(dev), "755")?;
         host::write(dev, &format!("{}/exterior.cmd", bin_dir(dev)), SEND_CMD, "755")?;
     }
+    let agy = dev["agents"].as_array().is_some_and(|a| a.iter().any(|r| r["kind"] == "agy"));
+    if agy && !(host::is_local(dev) && cfg!(windows)) {
+        match host::run(dev, &format!("python3 -c {}", host::quote(AGY_HOOK)), 30) {
+            Ok(o) if !o.trim().is_empty() => crate::store::log(&format!("{}: {}", dev["name"].as_str().unwrap_or(""), o.trim())),
+            Ok(_) => {}
+            Err(e) => crate::store::log(&format!("{}: agy no-subagent hook not checked: {e}", dev["name"].as_str().unwrap_or(""))),
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    /// The agy hook: written once by name, other hooks kept, the old name gone, nothing added on a second run.
+    #[cfg(unix)]
+    #[test]
+    fn agy_hook_once() {
+        let home = std::env::temp_dir().join(format!("exterior-agyhook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for b in [home.clone(), home.join(".agy1-home")] { std::fs::create_dir_all(b.join(".gemini/antigravity-cli")).unwrap(); std::fs::create_dir_all(b.join(".gemini/config")).unwrap(); }
+        let f = home.join(".agy1-home/.gemini/config/hooks.json");
+        std::fs::write(&f, r#"{"other": {"Stop": []}, "no-subagent": {"PreToolUse": []}}"#).unwrap();
+        // a home agy has not used gets nothing
+        std::fs::create_dir_all(home.join(".agy9-home")).unwrap();
+        let run = || std::process::Command::new("python3").arg("-c").arg(super::AGY_HOOK).env("HOME", &home).output().unwrap();
+        assert!(run().status.success());
+        let first = std::fs::read_to_string(&f).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert!(v["other"].is_object() && v["no-subagent"].is_null() && v["exterior-no-subagent"]["PreToolUse"][0]["matcher"].as_str().unwrap().contains("invoke_subagent"));
+        assert!(home.join(".gemini/config/hooks.json").exists());
+        assert!(!home.join(".agy9-home/.gemini").exists());
+        let again = run();
+        assert!(String::from_utf8_lossy(&again.stdout).trim().is_empty(), "nothing written the second time");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn role_placeholders() {
         let roles = vec![("主协调".to_string(), "global".to_string()), ("收件".to_string(), "ab".to_string())];

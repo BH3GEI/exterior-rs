@@ -176,6 +176,12 @@ pub enum Ev {
     Exited { tid: String, gen: u64, why: String },
 }
 
+/// Built-in subagents are off for every agent exterior starts (Yao 12-14): another agent's work is a topic of its own,
+/// which the user sees. exterior sees to it itself, so nobody has to set it up: claude and codex on their command
+/// line; agy with a hook (prompt::install); pi has none.
+pub const NO_SUBAGENT_CLAUDE: &str = "Agent,Workflow";
+pub const NO_SUBAGENT_CODEX: [&str; 4] = ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"];
+
 #[derive(Clone)]
 pub struct Spec {
     pub tid: String,
@@ -190,6 +196,8 @@ pub struct Spec {
     pub resume: Option<String>,
     /// claude's effort level picked with /effort; "/effort" only lasts for one process, so it is passed again at start
     pub effort: Option<String>,
+    /// claude: start as a copy of the resumed session (--fork-session), leaving that session as it was
+    pub fork: bool,
 }
 
 /// claude's /effort levels, offered as buttons.
@@ -381,8 +389,10 @@ impl Agent {
         args.extend(params::args("claude_fixed_args"));
         let td = params::get("claude_thinking");
         if !td.is_empty() { args.push("--thinking-display".into()); args.push(td); }
-        if let Some(id) = &self.spec.resume { args.push("--resume".into()); args.push(id.clone()); }
+        if let Some(id) = &self.spec.resume { args.push("--resume".into()); args.push(id.clone()); if self.spec.fork { args.push("--fork-session".into()); } }
         if !self.spec.prompt.is_empty() { args.push("--append-system-prompt".into()); args.push(self.spec.prompt.clone()); }
+        // last on the line: --disallowedTools takes every value after it
+        args.push("--disallowedTools".into()); args.push(NO_SUBAGENT_CLAUDE.into());
         let (out, last) = self.spawn(args)?;
         let (tx, tid, gen, child, busy, pending, info) = (self.tx.clone(), self.spec.tid.clone(), self.spec.gen, self.child.clone(), self.busy.clone(), self.pending.clone(), self.info.clone());
         let interrupted = self.interrupted.clone();
@@ -429,7 +439,7 @@ impl Agent {
     fn start_codex(&mut self) -> Result<(), String> {
         // the model picked with /model in this topic, kept across restarts
         *self.model.lock().unwrap() = crate::store::note(&self.spec.tid)["model"].as_str().filter(|m| !m.is_empty() && !self.spec.tid.is_empty()).map(String::from);
-        let (out, last) = self.spawn(vec!["app-server".into()])?;
+        let (out, last) = self.spawn(NO_SUBAGENT_CODEX.iter().map(|a| a.to_string()).chain(["app-server".to_string()]).collect())?;
         let (tx, tid, gen, child, busy, pending) = (self.tx.clone(), self.spec.tid.clone(), self.spec.gen, self.child.clone(), self.busy.clone(), self.pending.clone());
         let (stdin, queue, thread, turn, model) = (self.stdin.clone(), self.queue.clone(), self.thread.clone(), self.turn.clone(), self.model.clone());
         std::thread::spawn(move || {
@@ -973,7 +983,7 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, b
         // everything the agent does besides answering: thinking, tool calls with their output, system events
         let step = |title: String, body: String| { let _ = tx.send(Ev::Step { tid: tid.clone(), gen, title, body }); };
         // the context the model saw for this answer: what it was given plus what it wrote
-        if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
+        if v["type"] == "assistant" {
             let u = &v["message"]["usage"];
             let n: u64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"].iter().filter_map(|k| u[*k].as_u64()).sum();
             if n > 0 { let _ = tx.send(Ev::Context { tid: tid.clone(), gen, tokens: n }); }
@@ -983,8 +993,6 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, b
                 match b["type"].as_str() {
                     Some("thinking") => if let Some(t) = b["thinking"].as_str().filter(|t| !t.trim().is_empty()) { step(text::THINKING.into(), t.trim().to_string()); },
                     Some("redacted_thinking") => step(text::THINKING.into(), text::THINKING_HIDDEN.into()),
-                    // a subagent's words (with --forward-subagent-text) are part of its work, not the answer
-                    Some("text") if !v["parent_tool_use_id"].is_null() => step(text::SUBAGENT.into(), b["text"].as_str().unwrap_or("").to_string()),
                 Some("text") if compacting => step(text::event_title(text::COMPACT_REPEAT), b["text"].as_str().unwrap_or("").to_string()),
                     // claude's answer to exterior's own "/effort auto": not part of the user's answer
                     Some("text") if quiet.load(std::sync::atomic::Ordering::SeqCst) > 0 => step(text::event_title(text::EFFORT_AUTO_REPLY), b["text"].as_str().unwrap_or("").to_string()),
@@ -1029,7 +1037,7 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Ev>, tid: String, gen: u64, b
                 // the model calls of this turn (num_turns), counted on the main model (the most used)
                 if let (Some(n), Some(u)) = (v["num_turns"].as_u64(), uses.iter_mut().max_by_key(|u| u.input + u.output + u.cache_read)) { u.calls = n; }
                 if !uses.is_empty() { let _ = tx.send(Ev::Usage { tid: tid.clone(), uses }); }
-                // calls still without a result (a background subagent's, say): shown now with what they were
+                // calls still without a result (a background command's, say): shown now with what they were
                 // asked, and kept, so the result that comes later is shown under the same call
                 for (name, input) in tools.values() { step(text::tool_waiting(&tool_title(name, input, false)), tool_body(input, None)); }
                 step(text::event_title("result"), pretty(&v));
@@ -1362,7 +1370,7 @@ pub fn commands(dev: &Value, dir: &str, command: &str, kind: Kind) -> Vec<(Strin
                       json!([rpc("1", "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}})), rpc("2", "session/new", agy_session(dir, "", None))])),
         Kind::Codex => return vec![],
     };
-    let Ok(mut child) = crate::host::agent(dev, dir, &refs(&env(&Spec { tid: String::new(), prompt: String::new(), topic: String::new(), dev: dev.clone(), dir: dir.into(), command: command.into(), kind, gen: 0, resume: None, effort: None })), command, &args)
+    let Ok(mut child) = crate::host::agent(dev, dir, &refs(&env(&Spec { tid: String::new(), prompt: String::new(), topic: String::new(), dev: dev.clone(), dir: dir.into(), command: command.into(), kind, gen: 0, resume: None, effort: None, fork: false })), command, &args)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return vec![] };
     let mut stdin = child.stdin.take().unwrap();
     match ask.as_array() { Some(l) => for a in l { let _ = writeln!(stdin, "{a}"); }, None => { let _ = writeln!(stdin, "{ask}"); } }
@@ -1484,7 +1492,7 @@ pub fn tool_title(name: &str, input: &Value, failed: bool) -> String {
         else if n.contains("edit") || n.contains("write") || n.contains("patch") || n.contains("filechange") { "✏️" }
         else if n.contains("grep") || n.contains("glob") || n.contains("find") || n == "ls" { "🔎" }
         else if n.contains("web") || n.contains("fetch") || n.contains("search") { "🌐" }
-        else if n.contains("task") || n.contains("agent") { "🤖" } else { "🔧" };
+        else { "🔧" };
     let arg = ["command", "cmd", "file_path", "path", "pattern", "url", "query", "description", "prompt", "skill"].iter()
         .find_map(|k| input[*k].as_str().map(short)).unwrap_or_default();
     let mark = if failed { " ✗" } else { "" };
@@ -1680,7 +1688,7 @@ mod read_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let input = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
         let spec = Spec { tid: "tgbot:1".into(), prompt: String::new(), topic: String::new(), dev: Value::Null, dir: String::new(), command: String::new(),
-                          kind: Kind::Agy, gen: 1, resume: None, effort: None };
+                          kind: Kind::Agy, gen: 1, resume: None, effort: None, fork: false };
         let model = Arc::new(Mutex::new(Some("gemini-4-neon-high".to_string())));
         read_agy(std::io::Cursor::new(input.into_bytes()), &spec, &tx, 1, &Arc::default(), &Arc::default(), &Arc::default(), &Arc::default(), &Arc::default(), &model, &Arc::default());
         rx.try_iter().collect()

@@ -702,8 +702,13 @@ pub fn topic_cmd(what: &str, name: &str) -> Result<String, String> {
         // agents, else nothing is opened), and M is its topic model, as `topic model` would set it. Without them: the
         // settings new_topic_agent / new_topic_model; with neither, the device's first agent and no model
         "open" => {
-            let (name, want_agent, want_model, want_dev) = open_args(name)?;
+            let (name, want_agent, want_model, want_dev, fork) = open_args(name)?;
             if name.is_empty() { return Err(text::TOPIC_USAGE.into()); }
+            if let Some(src) = fork {
+                if want_agent.is_some() || want_dev.is_some() { return Err(text::FORK_OPTS.into()); }
+                let (chat, link) = fork_open(&name, &src, want_model.as_deref())?;
+                return Ok(text::topic_opened(&name, &chat, &link));
+            }
             let on_default = want_dev.as_deref().is_none_or(|d| store::default_device().is_some_and(|x| x["name"] == d));
             // the settings' default agent and model belong to the default device
             let (agent, model) = if on_default { open_pick(want_agent, want_model, &params::get("new_topic_agent"), &params::get("new_topic_model")) } else { (want_agent, want_model) };
@@ -1097,9 +1102,11 @@ fn start_agent(s: &mut Session, tx: &Sender<Ev>) -> Result<(), String> {
     let prompt = crate::prompt::session_text(&dev, &s.name, &s.tid, &s.dir)?;
     let spec = Spec { tid: s.tid.clone(), prompt, topic: s.name.clone(), dev: dev.clone(), dir: s.dir.clone(),
                       command: run_row["command"].as_str().unwrap_or("").to_string(), kind, gen: s.gen, resume: resume.clone(),
-                      effort: n["effort"].as_str().map(String::from) };
+                      effort: n["effort"].as_str().map(String::from), fork: n["fork_session"] == true && resume.is_some() };
     store::log(&format!("start {} ({}) for {} in {} resume {:?}", run_row["name"], spec.command, s.name, s.dir, resume));
     s.agent = Some(Agent::start(spec, tx.clone())?);
+    // a copy is made once: the copy's own session id comes back from the agent and is resumed from then on
+    store::note_set(&s.tid, "fork_session", Value::Null);
     set_status(&s.tid, st::RUNNING);
     Ok(())
 }
@@ -1899,12 +1906,21 @@ fn rotate(sessions: &Sessions, own: &Own, tx: &Sender<Ev>, chat: &str, acct: &st
 
 /// "名字 --agent X --model M" → (name, agent, model); the options may come anywhere after the name's words. An option
 /// without its value (or followed by another option) is a usage error: nothing is opened.
-fn open_args(s: &str) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+type OpenArgs = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+/// `<name> [--agent X] [--model M] [--device D] [--fork 源话题]` → (name, agent, model, device, fork).
+fn open_args(s: &str) -> Result<OpenArgs, String> {
     let w: Vec<&str> = s.split_whitespace().collect();
-    let (mut name, mut agent, mut model, mut device) = (vec![], None, None, None);
+    let (mut name, mut agent, mut model, mut device, mut fork) = (vec![], None, None, None, None);
     let mut i = 0;
     while i < w.len() {
         match w[i] {
+            // a topic name may have spaces: --fork takes the words up to the next option
+            "--fork" => {
+                let n = w[i + 1..].iter().take_while(|v| !v.starts_with("--")).count();
+                if n == 0 { return Err(text::TOPIC_USAGE.into()); }
+                fork = Some(w[i + 1..i + 1 + n].join(" "));
+                i += 1 + n;
+            }
             o @ ("--agent" | "--model" | "--device") => {
                 let v = w.get(i + 1).filter(|v| !v.starts_with('-')).ok_or(text::TOPIC_USAGE)?.to_string();
                 match o { "--agent" => agent = Some(v), "--model" => model = Some(v), _ => device = Some(v) }
@@ -1913,7 +1929,68 @@ fn open_args(s: &str) -> Result<(String, Option<String>, Option<String>, Option<
             x => { name.push(x); i += 1; }
         }
     }
-    Ok((name.join(" "), agent, model, device))
+    Ok((name.join(" "), agent, model, device, fork))
+}
+
+/// A random id in the form agents use for sessions.
+fn uuid() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::getrandom(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// On the device: copy agy conversation `src` to `new` (the conversation database with its id inside, the brain
+/// folder, the annotations). agy keeps them under ~/.gemini/antigravity-cli, or a ~/.agyN-home's for its accounts.
+/// The original is only read. On APFS `cp -c` makes clones: the copy shares the original's blocks and takes space
+/// only for what changes afterwards (a copy of a 50 MB conversation costs about nothing); elsewhere a plain copy.
+/// (No glob that may match nothing: zsh would stop.)
+fn agy_fork_cmd(src: &str, new: &str) -> String {
+    let t = uuid();
+    format!(r#"base=""; for b in "$HOME/.gemini/antigravity-cli" $(find "$HOME" -maxdepth 1 -name '.agy*-home' 2>/dev/null | sed 's|$|/.gemini/antigravity-cli|'); do if [ -f "$b/conversations/{src}.db" ]; then base="$b"; break; fi; done; if [ -z "$base" ]; then echo "no agy conversation {src}" >&2; exit 3; fi; cd "$base" && {{ cp -c "conversations/{src}.db" "conversations/{new}.db" 2>/dev/null || cp "conversations/{src}.db" "conversations/{new}.db"; }} && if [ -f "conversations/{src}.db-wal" ]; then cp "conversations/{src}.db-wal" "conversations/{new}.db-wal"; fi && sqlite3 "conversations/{new}.db" "update trajectory_meta set cascade_id='{new}', trajectory_id='{t}'" && if [ -d "brain/{src}" ]; then cp -cR "brain/{src}" "brain/{new}" 2>/dev/null || cp -R "brain/{src}" "brain/{new}"; fi && if [ -f "annotations/{src}.pbtxt" ]; then cp "annotations/{src}.pbtxt" "annotations/{new}.pbtxt"; fi"#)
+}
+
+/// `topic open <name> --fork <源话题>`: a new topic that goes on from a copy of the source topic's session, on its
+/// device, in its folder, with its agent (model: `model`, else the source's). The source is not touched. claude
+/// copies with --fork-session at its first start; agy's conversation is copied on the device here. → (chat, link)
+pub fn fork_open(name: &str, src: &str, model: Option<&str>) -> Result<(String, String), String> {
+    let sessions = LIVE.lock().unwrap().clone().ok_or(text::NOT_READY)?;
+    let (stid, sdev, sdir) = {
+        let ss = sessions.lock().unwrap();
+        if name_taken(&ss, name) { return Err(text::topic_exists(name)); }
+        let s = ss.values().find(|t| !t.deleted && (t.name == src || t.tid == src)).ok_or_else(|| text::relay_to_unknown(src, ""))?;
+        (s.tid.clone(), s.dev.clone(), s.dir.clone())
+    };
+    let n = store::note(&stid);
+    let sid = n["session"].as_str().filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).ok_or_else(|| text::fork_no_session(src))?.to_string();
+    let agent = n["agent"].as_str().unwrap_or("").to_string();
+    let dev = store::device(&sdev).ok_or_else(|| text::device_missing(&sdev))?;
+    let run = n["resolved"].as_str().unwrap_or(&agent).to_string();
+    let kind = store::agent(&dev, &run).and_then(|r| Kind::parse(r["kind"].as_str().unwrap_or(""))).ok_or(text::BAD_KIND)?;
+    // the copy first: no topic is made when it cannot be
+    let session = match kind {
+        Kind::Agy => { let id = uuid(); crate::host::run(&dev, &agy_fork_cmd(&sid, &id), 180).map_err(|e| text::fork_failed(src, &e))?; id }
+        Kind::Claude => sid.clone(),
+        k => return Err(text::fork_kind(k.name())),
+    };
+    let err = |(c, v): (u16, Value)| format!("{c} {}", v["error"].as_str().or(v["message"].as_str()).map(String::from).unwrap_or_else(|| v.to_string()));
+    let v = brief::post("/api/bots/user_topic", json!({"name": name})).map_err(err)?;
+    let chat = v["chat"].as_str().filter(|c| !c.is_empty()).ok_or(text::NOT_READY)?.to_string();
+    store::note_set(&chat, "device", json!(sdev));
+    store::note_set(&chat, "dir", json!(sdir));
+    store::note_set(&chat, "agent", json!(agent));
+    store::note_set(&chat, "session", json!(session));
+    if let Some(r) = n["resolved"].as_str() { store::note_set(&chat, "resolved", json!(r)); }
+    if let Some(m) = model.or(n["model"].as_str()) { store::note_set(&chat, "model", json!(m)); }
+    if kind == Kind::Claude { store::note_set(&chat, "fork_session", json!(true)); }
+    store::note_set(&chat, "from", json!(format!("fork:{}", n["name"].as_str().unwrap_or(src))));
+    // the timed refresh may have taken it on already, on the default device
+    if let Some(t) = sessions.lock().unwrap().get_mut(&chat) { t.dev = sdev.clone(); t.dir = sdir.clone(); }
+    refresh(&sessions);
+    store::log(&format!("fork {src} -> {name} ({chat}): {} session {session}", kind.name()));
+    Ok((chat, v["link"].as_str().unwrap_or("").to_string()))
 }
 
 /// A topic of this name that is still there.
@@ -2123,6 +2200,19 @@ fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
     for (key, topic, content) in due(&list, local % 86400 / 60, local / 86400, &fired) {
         fired[&key] = json!(local / 86400);
         store::set_state("schedules", fired.clone());
+        // `--fork <新话题名> [--model M] <内容>`: a copy of the topic is opened ({date} → today) and gets the content
+        let (topic, content) = match fork_opts(&content) {
+            Some((name, model, rest)) => {
+                let base = name.replace("{date}", &month_day(local / 86400));
+                let names: Vec<String> = sessions.lock().unwrap().values().filter(|s| !s.deleted).map(|s| s.name.clone()).collect();
+                let new = (1..).map(|i| if i == 1 { base.clone() } else { format!("{base}-{i}") }).find(|n| !names.contains(n)).unwrap_or(base);
+                match fork_open(&new, &topic, model.as_deref()) {
+                    Ok(_) => (new, rest),
+                    Err(e) => { store::log(&format!("schedule fork {topic} -> {new} failed: {e}")); continue }
+                }
+            }
+            None => (topic, content),
+        };
         let tid = sessions.lock().unwrap().values().find(|s| !s.deleted && s.name == topic).map(|s| s.tid.clone());
         let Some(tid) = tid else { store::log(&format!("schedule: no topic named {topic}")); continue };
         // a topic in focus mode (exterior reject): today's is not handed over
@@ -2133,6 +2223,33 @@ fn scheduled(sessions: &Sessions, own: &Own, tx: &Sender<Ev>) {
         store::note_set(&tid, "idle_compact_wait", Value::Null);
         handle(sessions, own, tx, &tid, &format!("{} {} {content}", text::SCHEDULE_FROM, params::get("relay_mark")), Src::Other);
     }
+}
+
+/// `--fork <新话题名> [--model M] <内容>` at the front of a scheduled message → (name, model, content).
+fn fork_opts(content: &str) -> Option<(String, Option<String>, String)> {
+    let rest = content.strip_prefix("--fork")?.strip_prefix(char::is_whitespace)?.trim_start();
+    let (name, mut rest) = rest.split_once(char::is_whitespace)?;
+    let mut model = None;
+    if let Some(r) = rest.trim_start().strip_prefix("--model").and_then(|r| r.strip_prefix(char::is_whitespace)) {
+        let (m, r2) = r.trim_start().split_once(char::is_whitespace)?;
+        model = Some(m.to_string());
+        rest = r2;
+    }
+    let rest = rest.trim();
+    (!name.is_empty() && !rest.is_empty()).then(|| (name.to_string(), model, rest.to_string()))
+}
+
+/// Day number (days since 1970-01-01) → "MM-DD".
+fn month_day(days: i64) -> String {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{m:02}-{d:02}")
 }
 
 /// When each topic's agent last said anything (any event).
@@ -2888,6 +3005,19 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_fork() {
+        assert_eq!(fork_opts("--fork Somnus-{date} --model gemini-4-neon-low 按说明整理"), Some(("Somnus-{date}".into(), Some("gemini-4-neon-low".into()), "按说明整理".into())));
+        assert_eq!(fork_opts("--fork 新话题 做事"), Some(("新话题".into(), None, "做事".into())));
+        assert_eq!(fork_opts("--fork 只有名字"), None);
+        assert_eq!(fork_opts("普通内容 --fork x"), None);
+        assert_eq!(month_day(20802), "12-15");
+        assert_eq!(month_day(0), "01-01");
+        let u = uuid();
+        assert!(u.len() == 36 && u.chars().filter(|c| *c == '-').count() == 4);
+        assert!(agy_fork_cmd("abc", "def").contains("cascade_id='def'"));
+    }
+
+    #[test]
     fn telegram_refusals_not_retried() {
         assert!(refused(502, &json!({"error": "telegram_error", "message": "Bad Request: PHOTO_INVALID_DIMENSIONS"})));
         assert!(refused(502, &json!({"error": "telegram_error", "message": "Forbidden: bot was blocked by the user"})));
@@ -2992,8 +3122,9 @@ mod tests {
     }
     #[test]
     fn open_options() {
-        let ok = |n: &str, a: Option<&str>, m: Option<&str>| Ok((n.to_string(), a.map(String::from), m.map(String::from), None));
-        assert_eq!(open_args("话题 --device intel --agent claude"), Ok(("话题".to_string(), Some("claude".to_string()), None, Some("intel".to_string()))));
+        let ok = |n: &str, a: Option<&str>, m: Option<&str>| Ok((n.to_string(), a.map(String::from), m.map(String::from), None, None));
+        assert_eq!(open_args("话题 --device intel --agent claude"), Ok(("话题".to_string(), Some("claude".to_string()), None, Some("intel".to_string()), None)));
+        assert_eq!(open_args("Somnus-12-15 --fork Polaris B --model m").map(|a| (a.0, a.2, a.4)), Ok(("Somnus-12-15".to_string(), Some("m".to_string()), Some("Polaris B".to_string()))));
         assert_eq!(open_args("美工 新话题 --agent cc3 --model m1"), ok("美工 新话题", Some("cc3"), Some("m1")));
         assert_eq!(open_args("话题 --model x"), ok("话题", None, Some("x")));
         assert_eq!(open_args("只有名字"), ok("只有名字", None, None));
