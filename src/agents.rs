@@ -1466,8 +1466,10 @@ pub fn transient(e: &str) -> bool {
     let e = e.to_lowercase();
     const ACCOUNT: [&str; 14] = ["401", "403", "unauthorized", "forbidden", "authentication", "api key", "oauth", "log in", "login",
         "usage limit", "limit reached", "quota", "credit", "billing"];
-    // "没有响应": exterior's own words for an agent that did not answer in time (text::no_response), at start or later
-    const NET: [&str; 34] = ["没有响应", "econnreset", "etimedout", "econnrefused", "econnaborted", "epipe", "eai_again", "enotfound", "ehostunreach",
+    // "没有响应": exterior's own words for an agent that did not answer in time (text::no_response), at start or later;
+    // "model_placeholder": an agent just started that has not got its model list yet ("unknown model key
+    // MODEL_PLACEHOLDER_M535", right after a restart) — it has a moment later
+    const NET: [&str; 35] = ["没有响应", "model_placeholder", "econnreset", "etimedout", "econnrefused", "econnaborted", "epipe", "eai_again", "enotfound", "ehostunreach",
         "enetunreach", "socket", "connection", "network", "timed out", "timeout", "fetch failed", "overloaded", "529", "500", "502",
         "503", "504", "internal server error", "bad gateway", "service unavailable", "stream disconnected", "reconnecting",
         "premature close", "other side closed", "no response", "upstream", "429", "rate limit", "too many requests"];
@@ -1637,7 +1639,9 @@ mod note_tests {
         assert!(claude_note(&json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"error":"overloaded"})).unwrap().contains("1/10"));
         assert!(claude_note(&json!({"type":"system","subtype":"api_retry","attempt":2})).is_some());   // every retry is shown
         for e in ["API Error: Connection dropped (ECONNRESET). A VPN, firewall…", "API Error: 529 overloaded_error", "stream disconnected before completion",
-                  "Request timed out.", "API Error: 503 Service Unavailable", "fetch failed"] { assert!(super::transient(e), "{e}"); }
+                  "Request timed out.", "API Error: 503 Service Unavailable", "fetch failed",
+                  "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found"] { assert!(super::transient(e), "{e}"); }
+        assert!(super::text::retrying(super::text::Source::Api, 1, 2, "rate_limit").contains("2 次都失败后由 exterior 接续，每秒一次"));
         for e in ["API Error: 401 authentication_error", "Claude AI usage limit reached|1795700000", "API Error: 403 forbidden",
                   "API Error: 400 prompt is too long", "You've hit your usage limit", "quota exceeded"] { assert!(!super::transient(e), "{e}"); }
         assert!(super::quota_error("Individual quota reached") && super::quota_error("You've hit your usage limit") && !super::quota_error("ECONNRESET"));

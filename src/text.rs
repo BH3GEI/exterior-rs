@@ -649,8 +649,11 @@ pub fn model_unknown(agent: &str, v: &str) -> String { format!("{agent} 的模�
 pub enum Source { Model, Api, Codex, Compaction }
 
 pub fn retrying(src: Source, a: i64, max: i64, e: &str) -> String {
+    // a turn the agent's own retries could not save is carried on by exterior (daemon: net_retry); a compaction is not
+    let then = match (&src, max) { (Source::Compaction, _) => String::new(), (_, m) if m > 0 => format!("\n{m} 次都失败后由 exterior 接续，每秒一次。"),
+        _ => "\n仍失败时由 exterior 接续，每秒一次。".into() };
     let who = match src { Source::Model => "模型", Source::Api => "接口", Source::Codex => "codex ", Source::Compaction => "上下文压缩" };
-    if max > 0 { format!("{who}请求失败，正在进行第 {a}/{max} 次重试：{e}") } else { format!("{who}请求失败，正在重试：{e}") }
+    if max > 0 { format!("{who}请求失败，正在进行第 {a}/{max} 次重试：{e}{then}") } else { format!("{who}请求失败，正在重试：{e}{then}") }
 }
 pub fn extension_error(e: &str) -> String { format!("pi 扩展出错：{e}") }
 pub fn extension_notice(m: &str) -> String { format!("pi 扩展提示：{m}") }
