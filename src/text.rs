@@ -469,14 +469,14 @@ exterior unwatch <会话ID或名字 | --all [来源]>：不再盯。
 exterior schedule list：带编号列出全部。exterior schedule rm <编号>：删除。
   不要用 cron、launchd 或会话内的定时工具。"),
     ("usage", "exterior usage [5h|24h|7d]：各订阅当前的额度窗口，以及这段时间各话题、各订阅用了多少。"),
-    ("reject", "exterior reject on <目标话题> [--allow <放行话题1,放行话题2>] [--owner <新负责人话题>]：目标话题进入专注模式（每次只能写一个目标话题）。
-  拒收期间：白名单以外的话题 exterior send 过去发不出去（命令非零退出），收到「对方Agent处于专注模式，拒绝接收消息，请自行决策」，设了 --owner 时再加「；如需协同请联系新负责人「…」」；发送方照常运行。目标话题盯的会话的新消息和定时消息也不送达。
+    ("reject", "exterior reject on <目标话题> [--allow <放行话题1,放行话题2>] [--new-guy <新负责人话题>]：目标话题进入专注模式（每次只能写一个目标话题）。--new-guy 指定的话题不存在时当场新建。
+  拒收期间：白名单以外的话题 exterior send 过去发不出去（命令非零退出），收到「对方Agent处于专注模式，拒绝接收消息，请自行决策」，设了 --new-guy 时为「；请联系新负责人「…」」；发送方照常运行。目标话题盯的会话的新消息和定时消息也不送达。
   Yao 本人的消息永远照常送达。已开启时再次 on 可改白名单（--allow 整体替换）和新负责人。
 exterior reject allow <目标话题> <放行话题> / exterior reject unallow <目标话题> <放行话题>：白名单加入或移除一个话题。
 exterior reject off <目标话题> --approved-by-user：关闭拒收。必须先得到 Yao 明确允许才能关闭，得到允许后再加 --approved-by-user。
 exterior reject status <目标话题>：看拒收状态、白名单、新负责人、已拦截条数。
   Yao 在 Telegram 话题里发 /exterior_reject on|off|allow|unallow|status …（同样的参数，可加 --lock；不写目标话题时就是当前话题）直接生效；Yao 锁定后只有 Yao 本人能修改或关闭。
-  例：exterior reject on Polaris Aa --allow wxbrief --owner 另一话题"),
+  例：exterior reject on Polaris Aa --allow wxbrief --new-guy 另一话题"),
 ];
 
 pub fn help(cmd: &str) -> String {
@@ -739,7 +739,7 @@ mod mention_tests {
     }
 }
 
-pub const REJECT_USAGE: &str = "用法：exterior reject on <目标话题> [--allow <放行话题1,放行话题2>] [--owner <新负责人话题>] | exterior reject allow <目标话题> <放行话题> | exterior reject unallow <目标话题> <放行话题> | exterior reject off <目标话题> --approved-by-user | exterior reject status <目标话题>（每次只能写一个目标话题）";
+pub const REJECT_USAGE: &str = "用法：exterior reject on <目标话题> [--allow <放行话题1,放行话题2>] [--new-guy <新负责人话题>] | exterior reject allow <目标话题> <放行话题> | exterior reject unallow <目标话题> <放行话题> | exterior reject off <目标话题> --approved-by-user | exterior reject status <目标话题>（每次只能写一个目标话题）";
 pub const REJECT_NO_TARGET: &str = "必须写明一个目标话题名，例如：exterior reject status <目标话题>";
 pub const REJECT_ALLOW_ARGS: &str = "用法：exterior reject allow|unallow <目标话题> <放行话题>（两个都要是现有话题的名字）";
 pub const REJECT_LOCK_USER: &str = "--lock 只能由 Yao 本人在 Telegram 话题里用 /exterior_reject 设置";
@@ -747,9 +747,10 @@ pub const REJECT_NEEDS_APPROVAL: &str = "解除拒收必须先得到 Yao 明确�
 /// What the sender of a refused `exterior send` is told (Yao's words, 12-13).
 pub fn rejected(owner: &str) -> String {
     let base = "对方Agent处于专注模式，拒绝接收消息，请自行决策";
-    if owner.trim().is_empty() { base.to_string() } else { format!("{base}；如需协同请联系新负责人「{}」", owner.trim()) }
+    if owner.trim().is_empty() { base.to_string() } else { format!("{base}；请联系新负责人「{}」", owner.trim()) }
 }
 pub fn reject_locked(name: &str) -> String { format!("「{name}」的拒收已被 Yao 锁定，只有 Yao 本人能在 Telegram 用 /exterior_reject 修改或解除") }
+pub fn reject_new_guy_failed(who: &str, e: &str) -> String { format!("新负责人话题「{who}」不存在，自动新建失败：{e}；拒收没有开启") }
 pub fn reject_not_on(name: &str) -> String { format!("「{name}」没有开启拒收") }
 /// `exterior reject status` (and what on, allow and unallow say).
 pub fn reject_status(name: &str, r: Option<&serde_json::Value>) -> String {

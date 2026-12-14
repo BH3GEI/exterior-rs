@@ -975,7 +975,15 @@ pub fn reject_cmd(from: &str, what: &str, rest: &str, user: bool) -> Result<Stri
                 Some(l) => Some(l.iter().map(|a| find(a).ok_or_else(|| unknown(a))).collect::<Result<Vec<_>, _>>()?),
                 None => None,
             };
-            if let Some(o) = &c.owner { if find(o).is_none() { return Err(unknown(o)); } }
+            // the new guy: a topic of that name, opened right now (as `exterior topic open` would) if there is none yet,
+            // so the senders turned away can reach it at once
+            if let Some(o) = &c.owner {
+                if find(o).is_none() {
+                    topic_cmd("open", o).map_err(|e| text::reject_new_guy_failed(o, &e))?;
+                    refresh(&sessions);
+                    store::log(&format!("{name}: reject on, new guy {o} opened"));
+                }
+            }
             let r = reject::on(&tid, allow, c.owner.as_deref(), c.lock);
             store::log(&format!("{name}: reject on (allow {}, owner {:?}, lock {}) by {by}", r["allow"], r["owner"], r["lock"]));
             Ok(text::reject_status(&name, Some(&r)))
@@ -3216,7 +3224,7 @@ mod lane_tests {
         assert_eq!(reject_cmd("tgbot:rj1", "status", "", false).unwrap_err(), text::REJECT_NO_TARGET);
         assert!(reject_cmd("tgbot:rj1", "status", "专注 话题", false).unwrap().contains("没有开启"));
         for (w, r) in [("on", "--all"), ("on", "*"), ("on", "all"), ("off", "* --approved-by-user"), ("on", "没这个话题"), ("on", "专注 话题 --allow 没这个"),
-                       ("on", "专注 话题 --owner 没这个"), ("allow", "专注 话题"), ("clear", "")] {
+                       ("on", "专注 话题 --new-guy 没这个"), ("allow", "专注 话题"), ("clear", "")] {
             assert!(reject_cmd("tgbot:rj1", w, r, false).is_err(), "{w} {r}");
         }
         assert!(store::state("reject").as_object().is_none_or(|o| o.is_empty()));
@@ -3234,8 +3242,8 @@ mod lane_tests {
         // other topics are not affected
         assert!(relay("tgbot:rj2", "接手", "找别人").is_ok());
         // a new owner; the allow list stays
-        reject_cmd("tgbot:rj1", "on", "专注 话题 --owner 接手", false).unwrap();
-        assert_eq!(relay("tgbot:rj2", "专注 话题", "再问").unwrap_err(), "对方Agent处于专注模式，拒绝接收消息，请自行决策；如需协同请联系新负责人「接手」");
+        reject_cmd("tgbot:rj1", "on", "专注 话题 --new-guy 接手", false).unwrap();
+        assert_eq!(relay("tgbot:rj2", "专注 话题", "再问").unwrap_err(), "对方Agent处于专注模式，拒绝接收消息，请自行决策；请联系新负责人「接手」");
         assert!(relay("tgbot:rj3", "专注 话题", "还能发").is_ok());
         // allow / unallow one topic (names with spaces on both sides)
         assert!(reject_cmd("tgbot:rj1", "allow", "专注 话题 其他", false).unwrap().contains("放行 话题、其他"));
@@ -3268,7 +3276,7 @@ mod lane_tests {
         handle(&sessions, &own, &tx, "tgbot:rj1", "/exterior_reject on --lock", Src::User);
         assert_eq!(reject::get("tgbot:rj1").unwrap()["lock"], json!(true));
         wait(&|| of(&got, "tgbot:rj1").iter().any(|m| m.contains("Yao 已锁定")));
-        for (w, r) in [("off", "专注 话题 --approved-by-user"), ("allow", "专注 话题 其他"), ("on", "专注 话题 --owner 接手")] {
+        for (w, r) in [("off", "专注 话题 --approved-by-user"), ("allow", "专注 话题 其他"), ("on", "专注 话题 --new-guy 接手")] {
             assert!(reject_cmd("tgbot:rj1", w, r, false).unwrap_err().contains("锁定"), "{w} {r}");
         }
         handle(&sessions, &own, &tx, "tgbot:rj1", "/exterior_reject off", Src::User);

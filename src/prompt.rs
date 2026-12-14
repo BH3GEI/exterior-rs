@@ -167,9 +167,9 @@ exit $rc"#);
 # exterior topic open <话题名> [--agent X] [--model M] [--device D]：开一个新话题交给另一个 agent（返回 chat；不指定时用设置里的默认 agent 和模型，开在默认设备上）；exterior topic close <话题名或 chat>：任务完成后关闭。
 # exterior draft <会话ID或名字> <内容>：写一条 brief 草稿等 Yao 处理；exterior draft list；exterior draft rm <编号>。
 # exterior schedule list / add <HH:MM> <话题名> <内容> / rm <编号>：每天定时发给某个话题的消息（旧金山时间）。
-# exterior reject on <目标话题> [--allow 放行话题,…] [--owner 新负责人] / allow|unallow <目标话题> <放行话题> / off <目标话题> --approved-by-user / status <目标话题>：专注模式（关闭须先得到 Yao 允许）。
+# exterior reject on <目标话题> [--allow 放行话题,…] [--new-guy 新负责人] / allow|unallow <目标话题> <放行话题> / off <目标话题> --approved-by-user / status <目标话题>：专注模式（关闭须先得到 Yao 允许）。
 # 由 exterior 安装，每次启动时覆盖。
-USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject on <目标话题> [--allow 放行话题,…] [--owner 新负责人]|allow|unallow <目标话题> <放行话题>|off <目标话题> --approved-by-user|status <目标话题> | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
+USAGE='用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject on <目标话题> [--allow 放行话题,…] [--new-guy 新负责人]|allow|unallow <目标话题> <放行话题>|off <目标话题> --approved-by-user|status <目标话题> | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
 usage() {{ echo "$USAGE" >&2; exit 2; }}
 # --help / -h anywhere: the usage, nothing sent
 # (send: only in place of the topic; what it sends may say --help)
@@ -197,7 +197,7 @@ fn send_ps1(dev: &Value) -> String {
     // with a byte order mark: Windows PowerShell reads a file without one in the local code page
     format!("\u{feff}{}", format!(r#"# exterior send <话题名> <内容>：经 exterior 给其他话题发消息，自动署名。内容里写 ![说明](路径) 可附图片或文件。
 # 由 exterior 安装，每次启动时覆盖。
-$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject on <目标话题> [--allow 放行话题,…] [--owner 新负责人]|allow|unallow <目标话题> <放行话题>|off <目标话题> --approved-by-user|status <目标话题> | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
+$usage = '用法：exterior send <话题名> <内容> | exterior topic open|close <话题名> | exterior draft <会话> <内容> | exterior draft list | exterior draft rm <编号> | exterior watch [会话ID或名字 | --all [来源] | --list | --flush [话题]] [--batch 30m] | exterior unwatch <会话ID或名字 | --all [来源]> | exterior schedule list|add <HH:MM> <话题> <内容>|rm <编号> | exterior reject on <目标话题> [--allow 放行话题,…] [--new-guy 新负责人]|allow|unallow <目标话题> <放行话题>|off <目标话题> --approved-by-user|status <目标话题> | exterior usage [5h|24h|7d] | exterior help [命令]（每条命令的说明）'
 $cmd = [string]$args[0]; $to = ''; $text = ''
 $help = if ($cmd -eq 'send') {{ $args.Count -ge 2 -and ($args[1] -eq '--help' -or $args[1] -eq '-h') }} else {{ [bool]($args | Where-Object {{ $_ -eq '--help' -or $_ -eq '-h' }}) }}
 if ($help) {{ [Console]::Out.WriteLine($usage); exit 0 }}
@@ -331,7 +331,7 @@ mod tests {
             assert_eq!(run(&["schedule", "add", "07:30", "exterior 开发", "看看"]), Some(0));
             assert_eq!(run(&["schedule"]), Some(2));
             assert_eq!(run(&["reject"]), Some(0));
-            assert_eq!(run(&["reject", "on", "exterior 开发", "--allow", "wxbrief,主协调", "--owner", "主协调"]), Some(0));
+            assert_eq!(run(&["reject", "on", "exterior 开发", "--allow", "wxbrief,主协调", "--new-guy", "主协调"]), Some(0));
             assert_eq!(run(&["reject", "off", "exterior 开发", "--approved-by-user"]), Some(0));
             // each invocation has its own request id (curl's retries of it carry the same one)
             let g: Vec<_> = got.lock().unwrap().iter().map(|b| form(b)).collect();
@@ -343,7 +343,7 @@ mod tests {
             assert_eq!(g, vec![want("watch", "wx@chatroom", ""), want("send", "主协调", "a b"),
                                want("send", "exterior 开发", "中文 & 符号 = %20 + \"引号\"\n第二行 '单引号'"), want("watch", "", ""), want("usage", "7d", ""),
                                want("watch", "--all wechat", ""), want("topic", "open", "新任务"), want("draft", "list", ""), want("draft", "123@chatroom", "你好 明天见"), want("watch", "--flush", ""), want("send", "收件", "用 --help 看用法"), want("schedule", "add", "07:30 exterior 开发 看看"),
-                               want("reject", "status", ""), want("reject", "on", "exterior 开发 --allow wxbrief,主协调 --owner 主协调"), want("reject", "off", "exterior 开发 --approved-by-user")], "windows {windows}");
+                               want("reject", "status", ""), want("reject", "on", "exterior 开发 --allow wxbrief,主协调 --new-guy 主协调"), want("reject", "off", "exterior 开发 --approved-by-user")], "windows {windows}");
             // on Windows nothing but ASCII may reach curl's command line
             let args = std::fs::read_to_string(&log).unwrap();
             assert_eq!(args.is_ascii(), windows, "{args}");

@@ -75,7 +75,7 @@ pub fn refuses(tid: &str, sender: &[&str]) -> Option<Value> {
 }
 
 /// What `exterior reject` was given: the action, the names before the first flag (the target topic, and for
-/// allow/unallow the sender after it), --allow, --owner, --lock, --approved-by-user.
+/// allow/unallow the sender after it), --allow, --new-guy, --lock, --approved-by-user.
 #[derive(Debug, PartialEq, Default)]
 pub struct Cmd { pub action: String, pub names: String, pub allow: Option<Vec<String>>, pub owner: Option<String>, pub lock: bool, pub approved: bool }
 
@@ -97,7 +97,7 @@ pub fn parse(what: &str, rest: &str) -> Result<Cmd, String> {
         let val = words[i + 1..j].join(" ");
         match flag {
             "--allow" => c.allow = Some(val.split([',', '，', '、']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
-            "--owner" if !val.is_empty() => c.owner = Some(val),
+            "--new-guy" if !val.is_empty() => c.owner = Some(val),
             "--lock" if val.is_empty() => c.lock = true,
             "--approved-by-user" if val.is_empty() => c.approved = true,
             _ => return Err(usage()),
@@ -123,7 +123,7 @@ mod tests {
     fn parsing() {
         assert_eq!(parse("", "").unwrap().action, "status");
         assert_eq!(parse("status", "Polaris Aa").unwrap().names, "Polaris Aa");
-        let c = parse("on", "Polaris Aa --allow wxbrief,exterior 开发，B --owner 新 负责人").unwrap();
+        let c = parse("on", "Polaris Aa --allow wxbrief,exterior 开发，B --new-guy 新 负责人").unwrap();
         assert_eq!((c.names.as_str(), c.allow.clone().unwrap(), c.owner.as_deref(), c.lock),
                    ("Polaris Aa", vec!["wxbrief".to_string(), "exterior 开发".into(), "B".into()], Some("新 负责人"), false));
         assert_eq!(parse("on", "A --allow").unwrap().allow, Some(vec![]), "--allow alone empties the list");
@@ -131,7 +131,7 @@ mod tests {
         assert_eq!(parse("off", "A B --approved-by-user").unwrap(), Cmd { action: "off".into(), names: "A B".into(), approved: true, ..Cmd::default() });
         assert_eq!(parse("allow", "Polaris Aa wxbrief").unwrap().names, "Polaris Aa wxbrief");
         for (w, r) in [("on", "--all"), ("on", "*"), ("on", "all --allow x"), ("off", "* --approved-by-user"), ("clear", ""), ("add", "A"),
-                       ("on", "A --approved-by-user"), ("off", "A --owner B"), ("allow", "A B --owner C"), ("status", "A --lock"), ("on", "A --bogus")] {
+                       ("on", "A --approved-by-user"), ("off", "A --new-guy B"), ("allow", "A B --new-guy C"), ("status", "A --lock"), ("on", "A --bogus")] {
             assert!(parse(w, r).is_err(), "{w} {r}");
         }
     }
@@ -154,7 +154,7 @@ mod tests {
         assert!(refuses("tgbot:a", &["B", "tgbot:b"]).is_none());
         allow("tgbot:a", "tgbot:b", "B", false);
         assert!(refuses("tgbot:a", &["B", "tgbot:b"]).is_some());
-        // on again without --allow/--owner: they stay; the count, since and a lock stay too
+        // on again without --allow/--new-guy: they stay; the count, since and a lock stay too
         on("tgbot:a", None, None, true);
         let r = on("tgbot:a", None, None, false);
         assert_eq!((r["owner"].clone(), r["allow"].as_array().unwrap().len(), r["count"].clone(), r["lock"].clone()), (json!("C"), 1, json!(3), json!(true)));
