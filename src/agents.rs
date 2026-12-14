@@ -179,8 +179,12 @@ pub enum Ev {
 /// Built-in subagents are off for every agent exterior starts (Yao 12-14): another agent's work is a topic of its own,
 /// which the user sees. exterior sees to it itself, so nobody has to set it up: claude and codex on their command
 /// line; agy with a hook (prompt::install); pi has none.
-pub const NO_SUBAGENT_CLAUDE: &str = "Agent,Workflow";
-pub const NO_SUBAGENT_CODEX: [&str; 4] = ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"];
+/// claude: its subagent tools, and those that go round exterior's topics and schedules (messages to other agents,
+/// its own timers and remote triggers; exterior send and exterior schedule are the way)
+pub const NO_SUBAGENT_CLAUDE: &str = "Agent,Workflow,SendMessage,ListAgents,CronCreate,CronDelete,CronList,RemoteTrigger";
+/// codex: its subagent tools (agents.enabled=false turns them all off as long as multi_agent_v2 stays off; the old
+/// features.multi_agent is deprecated and only warns), messages between agents and its own automations (scheduled runs)
+pub const NO_SUBAGENT_CODEX: [&str; 14] = ["-c", "agents.enabled=false", "-c", "features.multi_agent_v2=false", "-c", "features.multi_agent_v2_dynamic_tools=false", "-c", "features.runtime_agent_instances=false", "-c", "features.agent_message_board=false", "-c", "features.agent_message_board_mcp=false", "-c", "features.in_app_local_automation=false"];
 
 #[derive(Clone)]
 pub struct Spec {

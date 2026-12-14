@@ -230,7 +230,7 @@ const SEND_CMD: &str = "@echo off\r\nrem exterior send: runs exterior.ps1 next t
 /// account's hooks.json (~ and every ~/.agy*-home that agy has used): the same entry is replaced, never added again;
 /// other hooks stay; the file is written only when it changes; one it cannot read is left alone.
 pub const AGY_HOOK: &str = r#"import json, os, glob
-hook = {"PreToolUse": [{"matcher": "define_subagent|invoke_subagent|manage_subagents|swarm|run_workflow", "hooks": [{"type": "command", "command": "echo '{\"decision\":\"deny\",\"reason\":\"exterior 禁用内置 subagent：要别的 agent 干活请开话题（exterior help topic）\"}'", "timeout": 5}]}]}
+hook = {"PreToolUse": [{"matcher": "define_subagent|invoke_subagent|manage_subagents|swarm|run_workflow|send_message|schedule", "hooks": [{"type": "command", "command": "echo '{\"decision\":\"deny\",\"reason\":\"exterior 禁用内置 subagent、消息和定时：要别的 agent 干活请开话题，发消息用 exterior send，定时用 exterior schedule（见 exterior help）\"}'", "timeout": 5}]}]}
 home = os.path.expanduser("~")
 for base in [home] + sorted(glob.glob(os.path.join(home, ".agy*-home"))):
     if not os.path.isdir(os.path.join(base, ".gemini", "antigravity-cli")):

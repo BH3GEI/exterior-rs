@@ -3374,8 +3374,9 @@ mod lane_tests {
         // always one named topic; never several or all at once
         assert_eq!(reject_cmd("tgbot:rj1", "status", "", false).unwrap_err(), text::REJECT_NO_TARGET);
         assert!(reject_cmd("tgbot:rj1", "status", "专注 话题", false).unwrap().contains("没有开启"));
+        // (--new-guy naming a topic that does not exist is not refused since 0.9.62: that topic is opened at once)
         for (w, r) in [("on", "--all"), ("on", "*"), ("on", "all"), ("off", "* --approved-by-user"), ("on", "没这个话题"), ("on", "专注 话题 --allow 没这个"),
-                       ("on", "专注 话题 --new-guy 没这个"), ("allow", "专注 话题"), ("clear", "")] {
+                       ("allow", "专注 话题"), ("clear", "")] {
             assert!(reject_cmd("tgbot:rj1", w, r, false).is_err(), "{w} {r}");
         }
         assert!(store::state("reject").as_object().is_none_or(|o| o.is_empty()));
